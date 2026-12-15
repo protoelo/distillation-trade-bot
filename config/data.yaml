@@ -1,0 +1,23 @@
+# Veri katmanı ayarları (K1). Uç noktalar docs/binance/ dokümanından alınmıştır.
+
+symbols: [BTCUSDT, ETHUSDT]
+start_date: 2020-01-01        # Tarihsel indirmenin başlangıcı (UTC, dahil)
+
+archive:
+  base_url: https://data.binance.vision/
+  kline_intervals: [1h, 1m]
+  mark_price_intervals: [1m]
+
+rest:
+  base_url: https://fapi.binance.com
+  kline_limit: 1500           # /fapi/v1/klines en çok 1500
+  funding_limit: 1000         # /fapi/v1/fundingRate en çok 1000
+  timeout_s: 10
+  max_retries: 5
+  backoff_initial_ms: 200     # 429 ve "Service Unavailable" için üstel geri çekilme
+  backoff_max_ms: 60000
+  min_request_interval_ms: 250
+
+parsing:
+  decimal_scale: 10           # Daha hassas değer gelirse hata (sessiz yuvarlama yok)
+  bar_publish_lag_ms: 0       # available_at = close_time + 1 ms + bu gecikme
