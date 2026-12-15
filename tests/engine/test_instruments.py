@@ -30,8 +30,14 @@ def test_negative_qty() -> None:
         SPEC.round_qty_down(D("-1"))
 
 
-def test_base_instruments_empty_until_verified() -> None:
-    assert load_instruments(ROOT / "config" / "instruments.yaml") == {}
+def test_base_instruments_match_exchange_info_snapshot() -> None:
+    # Beklenen değerler 2026-12-15 exchangeInfo anlık görüntüsünden (config yorumunda).
+    inst = load_instruments(ROOT / "config" / "instruments.yaml")
+    assert inst["BTCUSDT"].tick_size == D("0.1")
+    assert inst["BTCUSDT"].step_size == D("0.001")
+    assert inst["BTCUSDT"].min_notional == D("50")
+    assert inst["ETHUSDT"].tick_size == D("0.01")
+    assert inst["ETHUSDT"].min_notional == D("20")
 
 
 def test_key_mismatch(tmp_path: Path) -> None:

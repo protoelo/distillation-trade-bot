@@ -1,3 +1,18 @@
-# Borsa filtreleri (GET /fapi/v1/exchangeInfo → symbols[].filters). Değerler doğrulanmış
-# exchangeInfo anlık görüntüsünden doldurulmalı; tahmin yazılmaz.
-instruments: {}
+# Borsa filtreleri: GET /fapi/v1/exchangeInfo anlık görüntüsü (serverTime 1797333645010,
+# 2026-12-15 UTC; kullanıcının bilgisayarından public okuma). Geçmişte bu değerler farklı olabilir;
+# backtest bugünkü filtreleri tüm döneme uygular (bilinen sınırlama).
+# Ek bilgiler: MARKET_LOT_SIZE maxQty BTC 120 / ETH 2000; PERCENT_PRICE 0.97–1.03;
+# marketTakeBound 0.03; liquidationFee 0.0125.
+instruments:
+  BTCUSDT:
+    symbol: BTCUSDT
+    tick_size: "0.10"
+    step_size: "0.001"
+    min_qty: "0.001"
+    min_notional: "50"
+  ETHUSDT:
+    symbol: ETHUSDT
+    tick_size: "0.01"
+    step_size: "0.001"
+    min_qty: "0.001"
+    min_notional: "20"
