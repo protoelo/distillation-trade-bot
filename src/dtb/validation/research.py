@@ -33,6 +33,7 @@ from dtb.config.settings import RiskLimits
 from dtb.costs.model import CostModel, CostSettings
 from dtb.engine.backtest import SymbolData, run_backtest
 from dtb.engine.decision import DecisionSettings
+from dtb.engine.execution import MARKET, ExecutionSettings
 from dtb.engine.instruments import InstrumentSpec
 from dtb.models.calibration.calibrate import Calibrator, brier, log_loss
 from dtb.models.direction.model import DirectionModel
@@ -310,8 +311,31 @@ def _fit_meta(
         "brier_cal": brier(pc, yc),
         "logloss_cal": log_loss(pc, yc),
         "base_rate": float(yc.mean()),
+        **_inner_score(c, pc, (pl_, ps_), ds),
     }
     return _Meta(model, cal, pl_, ps_, int(yc.size), rep)
+
+
+def _inner_score(
+    c: pl.DataFrame, p: F64, payoffs: tuple[Payoff, Payoff], ds: DecisionSettings
+) -> dict[str, float]:
+    """Ayar seçimi için iç skor: kalibrasyon parçasında (eğitim içi, testten önce) ihtiyatlı
+    EV filtresinden geçen adayların gerçekleşen net getirisi. p, xc ile aynı sırada (önce long)."""
+    nets = np.concatenate(
+        [c.filter(pl.col("chosen") == d)["net"].to_numpy() for d in ("long", "short")]
+    ).astype(np.float64)
+    is_long = np.concatenate(
+        [np.full(int((c["chosen"] == d).sum()), d == "long") for d in ("long", "short")]
+    )
+    g = np.where(is_long, payoffs[0].gain_low, payoffs[1].gain_low)
+    loss = np.where(is_long, payoffs[0].loss_high, payoffs[1].loss_high)
+    take = p * g - (1 - p) * loss > ds.ev.error_margin
+    sel = nets[take]
+    return {
+        "inner_n": float(sel.size),
+        "inner_mean_net": float(sel.mean()) if sel.size else 0.0,
+        "inner_sum_net": float(sel.sum()),
+    }
 
 
 def _with_meta(rows: pl.DataFrame, meta: _Meta, reg: list[str]) -> pl.DataFrame:
@@ -454,6 +478,7 @@ def backtest_arm(
     limits: RiskLimits,
     cost_settings: CostSettings,
     max_hold: timedelta,
+    execution: ExecutionSettings = MARKET,
 ) -> dict[str, Any]:
     spec = ARM_SPECS[arm]
     ds_arm = ds.model_copy(
@@ -492,6 +517,7 @@ def backtest_arm(
         cost=CostModel(cost_settings, stress),
         use_meta=spec.meta,
         max_hold=max_hold,
+        execution=execution,
     )
     eq = res.daily_equity["equity"].to_numpy()
     pnl = np.array([float(t.pnl + t.funding) for t in res.trades])
@@ -531,8 +557,9 @@ def configs_hash(config_dir: Path) -> str:
     return h.hexdigest()
 
 
-def experiment_dir(root: Path, cfg_hash: str, now: datetime) -> Path:
-    d = root / "artifacts" / "experiments" / f"{now:%Y%m%dT%H%M%S}_{cfg_hash[:12]}"
+def experiment_dir(root: Path, cfg_hash: str, now: datetime, tag: str = "") -> Path:
+    name = f"{now:%Y%m%dT%H%M%S}_{cfg_hash[:12]}" + (f"_{tag}" if tag else "")
+    d = root / "artifacts" / "experiments" / name
     d.mkdir(parents=True, exist_ok=False)
     return d
 

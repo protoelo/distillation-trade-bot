@@ -1,0 +1,16 @@
+# Deney 02 ayar araması (plan Bölüm 07: sınırlı bütçe, iç doğrulamayla seçim).
+# Her aday labeling.yaml ve execution.yaml üzerine yazılan alanlardır. Toplam deneme sayısı
+# (len(candidates)) DSR/PBO düzeltmesinde N olarak kullanılır; aday eklemek N'yi büyütür.
+# Seçim: her outer fold'da, o fold'un eğitim verisi içindeki kalibrasyon parçasında
+# "inner_mean_net" en yüksek aday (testten önce bilinir). Holdout kullanılmaz.
+selection_metric: inner_mean_net
+min_inner_trades: 100
+candidates:
+  m24_s1:   {execution: market, max_hold_hours: 24, stop_mult: 1.0, take_profit_mult: 1.5}
+  m24_s15:  {execution: market, max_hold_hours: 24, stop_mult: 1.5, take_profit_mult: 3.0}
+  m72_s1:   {execution: market, max_hold_hours: 72, stop_mult: 1.0, take_profit_mult: 1.5}
+  m72_s15:  {execution: market, max_hold_hours: 72, stop_mult: 1.5, take_profit_mult: 3.0}
+  l24_s1:   {execution: limit,  max_hold_hours: 24, stop_mult: 1.0, take_profit_mult: 1.5}
+  l24_s15:  {execution: limit,  max_hold_hours: 24, stop_mult: 1.5, take_profit_mult: 3.0}
+  l72_s1:   {execution: limit,  max_hold_hours: 72, stop_mult: 1.0, take_profit_mult: 1.5}
+  l72_s15:  {execution: limit,  max_hold_hours: 72, stop_mult: 1.5, take_profit_mult: 3.0}

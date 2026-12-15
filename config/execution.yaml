@@ -1,0 +1,11 @@
+# Emir tipi modeli (plan Bölüm 03). Etiketleme ve backtest AYNI kuralı kullanır.
+# market: t + gecikme sonrası ilk 1m açılışından taker; spread+kayma aleyhe.
+# limit : post-only limit, fiyat = karar anındaki son kapanış × (1 ∓ offset). Yalnız fiyat limiti
+#         KESİN geçerse (alışta low < limit, satışta high > limit) dolmuş sayılır (kuyruk ihtiyatı);
+#         dolum limit fiyatından, maker komisyonuyla. Pencerede dolmazsa işlem yok.
+# take_profit: limit ise TP seviyesi de kesin geçilince maker olarak dolar. Stop ve zaman aşımı
+#         her zaman taker'dır.
+entry: market
+take_profit: market
+limit_window_minutes: 15
+limit_offset_bps: 0

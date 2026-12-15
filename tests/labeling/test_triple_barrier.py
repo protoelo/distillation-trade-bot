@@ -11,6 +11,7 @@ import pytest
 from dtb.contracts.enums import Interval
 from dtb.costs.model import CostModel
 from dtb.data.parse import parse_funding, parse_klines
+from dtb.engine.execution import ExecutionSettings
 from dtb.labeling.triple_barrier import (
     LabelSettings,
     MinuteArrays,
@@ -170,3 +171,52 @@ def test_incomplete_horizon_dropped_by_default() -> None:
     assert "end_of_data" in kept["exit_reason"].to_list()
     assert "end_of_data" not in dropped["exit_reason"].to_list()
     assert dropped.height < kept.height
+
+
+# --- limit (maker) giriş ve maker TP ---
+
+LIMIT = ExecutionSettings(
+    entry="limit", take_profit="limit", limit_window_minutes=15, limit_offset_bps=D(0)
+)
+
+
+def test_scan_maker_tp_needs_trade_through() -> None:
+    touch = arrays([("100", "100", "100", "100"), ("100", "103", "99", "100")])
+    out = scan_barriers(
+        touch, 0, long=True, stop=9800, tp=10300, deadline_ms=T0_MS + 2 * 60_000, tp_strict=True
+    )
+    assert out.reason == "end_of_data"  # TP seviyesine dokunmak yetmedi
+    through = arrays([("100", "100", "100", "100"), ("100", "103.01", "99", "100")])
+    out = scan_barriers(
+        through, 0, long=True, stop=9800, tp=10300, deadline_ms=T0_MS + 9 * 60_000, tp_strict=True
+    )
+    assert (out.reason, out.exit_ref) == ("take_profit", 10300)
+
+
+def test_limit_entry_fill_and_no_fill_hand_case() -> None:
+    h = hourly(["100", "101", "100", "101", "100", "101", "100"])
+    flat = ("100", "100", "100", "100")
+    m = [flat] * (8 * 60)
+    m[5 * 60 + 5] = ("100", "100", "99.9", "100")  # 05:05'te fiyat 100'ün altına iniyor
+    df = label_events(
+        h,
+        minutes(m),
+        parse_funding([], "BTCUSDT", scale=10),
+        S,
+        CostModel(SETTINGS),
+        execution=LIMIT,
+    )
+    ev = df.filter(pl.col("decision_time") == T0 + timedelta(hours=5))
+    long = ev.filter(pl.col("direction") == "long").row(0, named=True)
+    short = ev.filter(pl.col("direction") == "short").row(0, named=True)
+    # Long limit 100 (04:59 kapanışı) → 05:05'te low 99,9 < 100 → 100'den maker dolum.
+    assert long["entry_time"] == T0 + timedelta(hours=5, minutes=5)
+    assert long["entry_price"] == D(100)
+    assert long["exit_reason"] == "timeout"
+    assert long["exit_price"] == D("99.97")  # zaman aşımı taker: 3 bps aleyhe
+    # brüt −0,0003; komisyon 0,0002 (maker) + 0,0005 × 0,9997 (taker)
+    assert long["net_ret"] == D("-0.0003") - D("0.0002") - D("0.0005") * D("0.9997")
+    # Short limit 100: high hiç 100'ü kesin geçmiyor → dolum yok, net 0, meta 0.
+    assert short["exit_reason"] == "no_fill"
+    assert short["net_ret"] == 0 and short["meta_label"] == 0
+    assert short["label_end_time"] == T0 + timedelta(hours=5, minutes=15, seconds=2)

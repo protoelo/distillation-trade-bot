@@ -22,6 +22,7 @@ from dtb.validation.research import (
     fold_signals,
     wide_events,
 )
+from dtb.validation.run_research import LABEL_COLUMNS, shuffle_labels
 from tests.engine.helpers import SETTINGS, SPEC
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -205,3 +206,19 @@ def test_backtest_arm_runs(fold0) -> None:  # type: ignore[no-untyped-def]
     )
     assert res["arm"] == "B" and res["stress"] == 1.0
     assert res["daily_equity"][0] == 10_000.0
+
+
+def test_shuffle_labels_keeps_marginals_and_features() -> None:
+    ev = synthetic_events()
+    sh = shuffle_labels(ev, 3)
+    assert sh.columns == ev.columns
+    assert sh.drop(LABEL_COLUMNS).equals(ev.drop(LABEL_COLUMNS))
+    for sym in SYMS:
+        a = ev.filter(pl.col("symbol") == sym)
+        b = sh.filter(pl.col("symbol") == sym)
+        for c in LABEL_COLUMNS:
+            assert a[c].sort().equals(b[c].sort())
+        assert not a["meta_long"].equals(b["meta_long"])
+    # Uzun/kısa çifti birlikte taşınır.
+    pairs = set(sh.select("net_long", "meta_long").iter_rows())
+    assert pairs <= set(ev.select("net_long", "meta_long").iter_rows())

@@ -13,6 +13,7 @@ from dtb.engine.fill_sim import (
     RejectReason,
     SimFill,
     simulate_exit,
+    simulate_limit_entry,
     simulate_market_entry,
 )
 from tests.engine.helpers import SETTINGS, SPEC, T0, bars, zero_cost
@@ -167,3 +168,58 @@ def test_exit_costs_applied() -> None:
     ev = run_exit([("100", "100", "97", "97")], cost=COST)
     assert ev.fill.price == D("97.9")  # type: ignore[attr-defined]
     assert ev.fill.commission == D("0.0979")  # type: ignore[attr-defined]
+
+
+# --- limit giriş ve maker TP ---
+
+
+def test_limit_entry_needs_trade_through() -> None:
+    w = timedelta(minutes=15)
+    touch = bars([FLAT, FLAT, ("100", "100", "100", "100")])
+    r = simulate_limit_entry(
+        touch, T0, Direction.LONG, D(2), limit_price=D(100), window=w, spec=SPEC, cost=COST
+    )
+    assert isinstance(r, Rejected) and r.reason is RejectReason.NO_FILL
+    through = bars([FLAT, FLAT, ("100", "100", "99.9", "100")])
+    f = simulate_limit_entry(
+        through, T0, Direction.LONG, D(2), limit_price=D(100), window=w, spec=SPEC, cost=COST
+    )
+    assert isinstance(f, SimFill)
+    assert f.time == T0 + timedelta(minutes=2)
+    assert (f.price, f.is_maker) == (D(100), True)
+    assert f.commission == D(200) * D("0.0002")  # maker, spread/kayma yok
+
+
+def test_limit_entry_window_and_short_side() -> None:
+    late = bars([FLAT] * 20 + [("100", "101", "100", "100")])
+    r = simulate_limit_entry(
+        late,
+        T0,
+        Direction.SHORT,
+        D(2),
+        limit_price=D(100),
+        window=timedelta(minutes=15),
+        spec=SPEC,
+        cost=COST,
+    )
+    assert isinstance(r, Rejected) and r.reason is RejectReason.NO_FILL
+
+
+def test_maker_take_profit_exit() -> None:
+    e = entry()
+    b = bars([FLAT, ("100", "102", "100", "101"), ("101", "102.01", "101", "101")])
+    ev = simulate_exit(
+        b,
+        e,
+        Direction.LONG,
+        stop_price=D(98),
+        take_profit=D(102),
+        deadline=T0 + timedelta(hours=1),
+        spec=SPEC,
+        cost=COST,
+        maker_take_profit=True,
+    )
+    assert ev.reason is ExitReason.TAKE_PROFIT
+    assert ev.fill.time == T0 + timedelta(minutes=2)  # 102'ye dokunmak yetmez, geçmeli
+    assert (ev.fill.price, ev.fill.is_maker) == (D(102), True)
+    assert ev.fill.commission == D(2) * D(102) * D("0.0002")

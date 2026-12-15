@@ -34,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dtb.contracts.enums import Direction, Side
 from dtb.costs.model import CostModel
+from dtb.engine.execution import MARKET, ExecutionSettings
 
 I64 = npt.NDArray[np.int64]
 
@@ -115,13 +116,23 @@ class BarrierOutcome:
 
 
 def scan_barriers(
-    m: MinuteArrays, entry_idx: int, *, long: bool, stop: int, tp: int, deadline_ms: int
+    m: MinuteArrays,
+    entry_idx: int,
+    *,
+    long: bool,
+    stop: int,
+    tp: int,
+    deadline_ms: int,
+    tp_strict: bool = False,
 ) -> BarrierOutcome:
-    """entry_idx'ten itibaren ilk bariyer. Stop ve TP tam sayı ölçekli fiyatlardır."""
+    """entry_idx'ten itibaren ilk bariyer. Stop ve TP tam sayı ölçekli fiyatlardır.
+    tp_strict: maker TP için seviyenin kesin geçilmesi gerekir (kuyruk ihtiyatı)."""
     end = int(np.searchsorted(m.open_ms, deadline_ms, side="left"))
     lo, hi = m.low[entry_idx:end], m.high[entry_idx:end]
     stop_hits = lo <= stop if long else hi >= stop
-    tp_hits = hi >= tp if long else lo <= tp
+    # tp_strict: lehte kesin geçiş (eşitlik dolum sayılmaz) → eşiği bir birim ileri kaydır.
+    tp_eff = (tp + 1 if long else tp - 1) if tp_strict else tp
+    tp_hits = hi >= tp_eff if long else lo <= tp_eff
     i_stop = int(np.argmax(stop_hits)) if stop_hits.any() else -1
     i_tp = int(np.argmax(tp_hits)) if tp_hits.any() else -1
     if i_stop >= 0 and (i_tp < 0 or i_stop <= i_tp):
@@ -174,6 +185,60 @@ def _funding_return(
     return -direction * total
 
 
+@dataclass(frozen=True)
+class _Entry:
+    idx: int  # dolum mumu (çıkış taraması buradan başlar)
+    ref: int  # bariyerlerin dayandığı ölçekli fiyat
+    price: Decimal  # gerçekleşen giriş fiyatı
+    maker: bool
+
+
+def _limit_level(m: MinuteArrays, t_ms: int, *, long: bool, ex: ExecutionSettings) -> int | None:
+    """Karar anındaki son kapanmış 1m kapanışından ölçekli limit (dolumu zorlaştıran yönde)."""
+    j = int(np.searchsorted(m.open_ms, t_ms - 60_000, side="right")) - 1
+    if j < 0:
+        return None
+    lvl = ex.limit_price(Decimal(int(m.close[j])), buy=long)
+    return math.floor(lvl) if long else math.ceil(lvl)
+
+
+def _entry(
+    m: MinuteArrays, first: int, t_ms: int, *, long: bool, cost: CostModel, ex: ExecutionSettings
+) -> _Entry | int | None:
+    """Giriş; limit pencerede dolmazsa limit seviyesi (int) döner, mum yoksa None."""
+    if not ex.limit_entry:
+        ref = int(m.open[first])
+        side = Side.BUY if long else Side.SELL
+        return _Entry(first, ref, cost.execution_price(m.price(ref), side), maker=False)
+    lvl = _limit_level(m, t_ms, long=long, ex=ex)
+    if lvl is None:
+        return None
+    start_ms = t_ms + cost.latency_ms
+    end = int(np.searchsorted(m.open_ms, start_ms + ex.limit_window_minutes * 60_000, side="left"))
+    hits = m.low[first:end] < lvl if long else m.high[first:end] > lvl
+    if not hits.any():
+        return lvl
+    return _Entry(first + int(np.argmax(hits)), lvl, m.price(lvl), maker=True)
+
+
+def _no_fill_row(t: Any, sym: Any, direction: Direction, common: dict[str, Any]) -> dict[str, Any]:
+    z = Decimal(0)
+    return {
+        "symbol": sym,
+        "decision_time": t,
+        "direction": direction.value,
+        **common,
+        "exit_reason": "no_fill",
+        "ambiguous": False,
+        "gross_ret": z,
+        "fee_ret": z,
+        "funding_ret": z,
+        "net_ret": z,
+        "meta_label": 0,
+        "is_zero": True,
+    }
+
+
 def label_events(
     bars_1h: pl.DataFrame,
     bars_1m: pl.DataFrame,
@@ -182,50 +247,75 @@ def label_events(
     cost: CostModel,
     *,
     keep_incomplete: bool = False,
+    execution: ExecutionSettings = MARKET,
 ) -> pl.DataFrame:
     """Her karar anı × {long, short} için bir satır. σ henüz yoksa olay üretilmez.
 
     Ufku veri sonunu aşan (end_of_data) olaylar sonucu kesinleşmediği için varsayılan olarak
-    çıkarılır (plan: eğitim sınırını aşan hedefler çıkarılır).
+    çıkarılır (plan: eğitim sınırını aşan hedefler çıkarılır). Limit girişte pencerede dolmayan
+    aday `no_fill` olarak net 0 ve meta 0 ile tutulur (işlem olmadı).
     """
     m = MinuteArrays.from_frame(bars_1m, s.price_int_scale)
     vol = hourly_volatility(bars_1h, s).drop_nulls("sigma")
     fa = FundingArrays.from_frame(funding)
     hold_ms = s.max_hold_hours * 3_600_000
     root_h = math.sqrt(s.max_hold_hours)
+    win_ms = execution.limit_window_minutes * 60_000
     rows: list[dict[str, Any]] = []
     sym = bars_1h["symbol"][0] if bars_1h.height else None
     for t, sigma in vol.iter_rows():
         t_ms = int(t.timestamp() * 1000)
-        entry_idx = int(np.searchsorted(m.open_ms, t_ms + cost.latency_ms, side="left"))
-        if entry_idx >= len(m.open_ms) or sigma <= 0:
+        first = int(np.searchsorted(m.open_ms, t_ms + cost.latency_ms, side="left"))
+        if first >= len(m.open_ms) or sigma <= 0:
             continue
-        entry_ms = int(m.open_ms[entry_idx])
-        entry_ref = int(m.open[entry_idx])
-        deadline_ms = entry_ms + hold_ms
         stop_frac = s.stop_mult * sigma * root_h
         tp_frac = s.take_profit_mult * sigma * root_h
         for direction in (Direction.LONG, Direction.SHORT):
             long = direction is Direction.LONG
             sign = 1 if long else -1
+            ent = _entry(m, first, t_ms, long=long, cost=cost, ex=execution)
+            if ent is None:
+                continue
+            common = {"sigma": sigma, "stop_frac": stop_frac, "tp_frac": tp_frac}
+            if isinstance(ent, int):
+                end_ms = t_ms + cost.latency_ms + win_ms
+                if end_ms > int(m.open_ms[-1]) and not keep_incomplete:
+                    continue
+                px = m.price(ent)
+                row = _no_fill_row(t, sym, direction, common)
+                row |= {"entry_time_ms": end_ms, "exit_time_ms": end_ms}
+                rows.append(row | {"entry_price": px, "exit_price": px})
+                continue
+            entry_ms = int(m.open_ms[ent.idx])
             # Bariyerler ölçekli tam sayıya aleyhe yuvarlanır (stop daha erken tetiklenir).
             stop = (
-                math.ceil(entry_ref * (1 - stop_frac))
+                math.ceil(ent.ref * (1 - stop_frac))
                 if long
-                else math.floor(entry_ref * (1 + stop_frac))
+                else math.floor(ent.ref * (1 + stop_frac))
             )
-            tp = (
-                math.ceil(entry_ref * (1 + tp_frac))
-                if long
-                else math.floor(entry_ref * (1 - tp_frac))
+            tp = math.ceil(ent.ref * (1 + tp_frac)) if long else math.floor(ent.ref * (1 - tp_frac))
+            out = scan_barriers(
+                m,
+                ent.idx,
+                long=long,
+                stop=stop,
+                tp=tp,
+                deadline_ms=entry_ms + hold_ms,
+                tp_strict=execution.maker_take_profit,
             )
-            out = scan_barriers(m, entry_idx, long=long, stop=stop, tp=tp, deadline_ms=deadline_ms)
             if out.reason == "end_of_data" and not keep_incomplete:
                 continue
-            p_in = cost.execution_price(m.price(entry_ref), Side.BUY if long else Side.SELL)
-            p_out = cost.execution_price(m.price(out.exit_ref), Side.SELL if long else Side.BUY)
+            p_in = ent.price
+            maker_exit = execution.maker_take_profit and out.reason == "take_profit"
+            p_out = (
+                m.price(out.exit_ref)
+                if maker_exit
+                else cost.execution_price(m.price(out.exit_ref), Side.SELL if long else Side.BUY)
+            )
             gross = sign * (p_out - p_in) / p_in
-            fees = cost.fee_rate(is_maker=False) * (1 + p_out / p_in)
+            fees = cost.fee_rate(is_maker=ent.maker) + cost.fee_rate(is_maker=maker_exit) * (
+                p_out / p_in
+            )
             exit_ms = int(m.open_ms[out.exit_index])
             fund = _funding_return(
                 fa, m, entry_ms=entry_ms, exit_ms=exit_ms, direction=sign, entry_price=p_in
@@ -236,9 +326,7 @@ def label_events(
                     "symbol": sym,
                     "decision_time": t,
                     "direction": direction.value,
-                    "sigma": sigma,
-                    "stop_frac": stop_frac,
-                    "tp_frac": tp_frac,
+                    **common,
                     "entry_time_ms": entry_ms,
                     "exit_time_ms": exit_ms,
                     "exit_reason": out.reason,

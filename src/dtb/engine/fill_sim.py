@@ -5,7 +5,9 @@ Kurallar (plan Bölüm 03):
   açılışındandır. Aynı kapanıştan garantili dolum varsayılmaz.
 - Aynı 1m mumda hem stop hem TP görülürse stop önce varsayılır ve olay `ambiguous` işaretlenir.
 - Fiyat stop seviyesinin ötesinde açılırsa (gap) dolum referansı açılış fiyatıdır.
-- Tüm dolumlar taker; fiyat spread+kayma×stres kadar aleyhe kaydırılır, tick'e aleyhe yuvarlanır.
+- Market dolumlar taker; fiyat spread+kayma×stres kadar aleyhe kaydırılır, tick'e aleyhe yuvarlanır.
+- Limit giriş (execution.yaml): fiyat limiti kesin geçerse limit fiyatından maker dolum; pencerede
+  dolmazsa NO_FILL. Maker TP: TP seviyesi kesin geçilince seviyeden maker dolum.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ class RejectReason(StrEnum):
     BELOW_MIN_QTY = "below_min_qty"
     BELOW_MIN_NOTIONAL = "below_min_notional"
     INVALID_STOP = "invalid_stop"
+    NO_FILL = "no_fill"
 
 
 class ExitReason(StrEnum):
@@ -45,6 +48,7 @@ class SimFill:
     reference_price: Decimal
     price: Decimal
     commission: Decimal
+    is_maker: bool = False
 
     @property
     def notional(self) -> Decimal:
@@ -108,6 +112,43 @@ def simulate_market_entry(
     return fill
 
 
+def simulate_limit_entry(
+    bars_1m: pl.DataFrame,
+    decision_time: datetime,
+    direction: Direction,
+    qty: Decimal,
+    *,
+    limit_price: Decimal,
+    window: timedelta,
+    spec: InstrumentSpec,
+    cost: CostModel,
+) -> SimFill | Rejected:
+    """Post-only limit giriş. Emir t + gecikmede borsadadır; [t+gecikme, +pencere) içinde açılan
+    mumlarda alışta low < limit (satışta high > limit) ilk görüldüğünde limit fiyatından dolar.
+    Limit fiyatı tick'e lehte değil, dolumu zorlaştıran yönde yuvarlanır (alış aşağı, satış yukarı).
+    """
+    side = _entry_side(direction)
+    if not qty.is_finite() or qty <= 0:
+        return Rejected(RejectReason.INVALID_QTY, f"qty={qty}")
+    q = spec.round_qty_down(qty)
+    if q < spec.min_qty:
+        return Rejected(RejectReason.BELOW_MIN_QTY, f"{q} < {spec.min_qty}")
+    buy = side is Side.BUY
+    # round_price_adverse(SELL) aşağı, (BUY) yukarı yuvarlar; limit için ters taraf gerekir.
+    px = spec.round_price_adverse(limit_price, Side.SELL if buy else Side.BUY)
+    if q * px < spec.min_notional:
+        return Rejected(RejectReason.BELOW_MIN_NOTIONAL, f"{q * px} < {spec.min_notional}")
+    start = decision_time + timedelta(milliseconds=cost.latency_ms)
+    win = bars_1m.filter((pl.col("open_time") >= start) & (pl.col("open_time") < start + window))
+    if win.height == 0:
+        return Rejected(RejectReason.NO_BAR, f"{start} sonrası mum yok")
+    hit = win.filter(pl.col("low") < px) if buy else win.filter(pl.col("high") > px)
+    if hit.height == 0:
+        return Rejected(RejectReason.NO_FILL, f"{window} içinde dolmadı")
+    t = hit["open_time"][0]
+    return SimFill(t, side, q, px, px, cost.commission(q * px, is_maker=True), is_maker=True)
+
+
 def simulate_exit(
     bars_1m: pl.DataFrame,
     entry: SimFill,
@@ -118,6 +159,7 @@ def simulate_exit(
     deadline: datetime,
     spec: InstrumentSpec,
     cost: CostModel,
+    maker_take_profit: bool = False,
 ) -> ExitEvent:
     """Girişten sonra ilk tetiklenen çıkış.
 
@@ -138,7 +180,10 @@ def simulate_exit(
                 ExitReason.TIMEOUT, _fill(t, side, entry.qty, o, spec=spec, cost=cost), False
             )
         stop_hit = lo <= stop_price if long else h >= stop_price
-        tp_hit = take_profit is not None and (h >= take_profit if long else lo <= take_profit)
+        if maker_take_profit:  # kuyruk ihtiyatı: seviye kesin geçilmeli
+            tp_hit = take_profit is not None and (h > take_profit if long else lo < take_profit)
+        else:
+            tp_hit = take_profit is not None and (h >= take_profit if long else lo <= take_profit)
         if stop_hit:
             gapped = o <= stop_price if long else o >= stop_price
             ref = o if gapped else stop_price
@@ -146,7 +191,19 @@ def simulate_exit(
             return ExitEvent(ExitReason.STOP, fill, ambiguous=tp_hit)
         if tp_hit and take_profit is not None:
             # TP lehte gap'te bile seviyeden dolar (ihtiyatlı: fazladan kazanç sayılmaz).
-            fill = _fill(t, side, entry.qty, take_profit, spec=spec, cost=cost)
+            if maker_take_profit:
+                px = spec.round_price_adverse(take_profit, side)
+                fill = SimFill(
+                    t,
+                    side,
+                    entry.qty,
+                    take_profit,
+                    px,
+                    cost.commission(entry.qty * px, is_maker=True),
+                    is_maker=True,
+                )
+            else:
+                fill = _fill(t, side, entry.qty, take_profit, spec=spec, cost=cost)
             return ExitEvent(ExitReason.TAKE_PROFIT, fill, ambiguous=False)
     last = window.tail(1) if window.height else bars_1m.tail(1)
     if last.height == 0:

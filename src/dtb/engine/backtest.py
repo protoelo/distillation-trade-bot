@@ -28,7 +28,14 @@ from dtb.contracts.enums import Direction
 from dtb.contracts.models import Fill
 from dtb.costs.model import CostModel
 from dtb.engine.decision import DecisionSettings, MarketInputs, decide
-from dtb.engine.fill_sim import ExitEvent, SimFill, simulate_exit, simulate_market_entry
+from dtb.engine.execution import MARKET, ExecutionSettings
+from dtb.engine.fill_sim import (
+    ExitEvent,
+    SimFill,
+    simulate_exit,
+    simulate_limit_entry,
+    simulate_market_entry,
+)
 from dtb.engine.instruments import InstrumentSpec
 from dtb.engine.ledger import Ledger
 from dtb.models.meta.decision import Payoff
@@ -116,6 +123,7 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
     cost: CostModel,
     use_meta: bool,
     max_hold: timedelta,
+    execution: ExecutionSettings = MARKET,
 ) -> BacktestResult:
     ledger = Ledger()
     by_sym = {d.symbol: d for d in data}
@@ -165,7 +173,7 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
                 qty=f.qty,
                 commission=f.commission,
                 commission_asset="USDT",
-                is_maker=False,
+                is_maker=f.is_maker,
             )
         )
 
@@ -239,15 +247,27 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             skipped[key] = skipped.get(key, 0) + 1
             continue
         intent = res.intent
-        entry = simulate_market_entry(
-            d.bars_1m, t, intent.direction, intent.qty, spec=d.spec, cost=cost
-        )
+        long = intent.direction is Direction.LONG
+        if execution.limit_entry:
+            entry = simulate_limit_entry(
+                d.bars_1m,
+                t,
+                intent.direction,
+                intent.qty,
+                limit_price=execution.limit_price(row["reference_price"], buy=long),
+                window=timedelta(minutes=execution.limit_window_minutes),
+                spec=d.spec,
+                cost=cost,
+            )
+        else:
+            entry = simulate_market_entry(
+                d.bars_1m, t, intent.direction, intent.qty, spec=d.spec, cost=cost
+            )
         if not isinstance(entry, SimFill):
             skipped[f"entry_{entry.reason.value}"] = (
                 skipped.get(f"entry_{entry.reason.value}", 0) + 1
             )
             continue
-        long = intent.direction is Direction.LONG
         sf, tf = Decimal(repr(row["stop_frac"])), Decimal(repr(row["tp_frac"]))
         stop = entry.reference_price * (1 - sf if long else 1 + sf)
         tp = entry.reference_price * (1 + tf if long else 1 - tf)
@@ -260,6 +280,7 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             deadline=entry.time + max_hold,
             spec=d.spec,
             cost=cost,
+            maker_take_profit=execution.maker_take_profit,
         )
         book(sym, entry)
         open_pos[sym] = _Open(intent.direction, t, entry, ex, intent.stressed_risk)

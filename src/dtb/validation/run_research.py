@@ -28,6 +28,7 @@ from dtb.config.settings import load_settings
 from dtb.contracts.clock import Clock, SystemClock
 from dtb.costs.model import CostModel, load_cost_settings
 from dtb.engine.decision import load_decision_settings
+from dtb.engine.execution import load_execution_settings
 from dtb.engine.instruments import load_instruments
 from dtb.features.engine import feature_columns
 from dtb.labeling.triple_barrier import label_events, load_label_settings
@@ -45,6 +46,7 @@ from dtb.validation.research import (
     git_commit,
     wide_events,
 )
+from dtb.validation.search import apply_candidate, load_search_settings
 
 log = structlog.get_logger(__name__)
 
@@ -65,6 +67,23 @@ def load_symbol(root: Path, sym: str, holdout: datetime) -> tuple[pl.DataFrame, 
         pl.col("decision_time") < holdout
     )
     return b1h, b1m, fund, feats
+
+
+LABEL_COLUMNS = ("net_long", "net_short", "meta_long", "meta_short")
+
+
+def shuffle_labels(events: pl.DataFrame, seed: int) -> pl.DataFrame:
+    """Etiket sütunlarını (birlikte) her sembol içinde rastgele permüte eder; özellikler,
+    fiyatlar ve zamanlar yerinde kalır. Backtest gerçek mumlarla yapıldığı için kârlı bir sonuç
+    sızıntıya işaret eder."""
+    rng = np.random.default_rng(seed)
+    parts = []
+    for sym in events["symbol"].unique(maintain_order=True).to_list():
+        e = events.filter(pl.col("symbol") == sym)
+        perm = pl.Series(rng.permutation(e.height))
+        lab = e.select(LABEL_COLUMNS)[perm]
+        parts.append(e.drop(LABEL_COLUMNS).hstack(lab).select(events.columns))
+    return pl.concat(parts)
 
 
 def chain(per_fold: list[dict[str, Any]], initial: float) -> dict[str, Any] | None:
@@ -88,6 +107,13 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
     ap.add_argument("--seeds", type=int, nargs="*")
     ap.add_argument("--folds", type=int, nargs="*")
     ap.add_argument("--stress", type=Decimal, nargs="*")
+    ap.add_argument("--candidate", help="config/search.yaml içindeki aday adı")
+    ap.add_argument(
+        "--shuffle-labels",
+        type=int,
+        default=None,
+        help="Kontrol testi: etiketleri sembol içinde bu seed ile karıştır (sinyal olmamalı).",
+    )
     a = ap.parse_args(argv)
     root: Path = a.root
     cfg = root / "config"
@@ -97,6 +123,9 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
     costs = load_cost_settings(cfg / "costs.yaml")
     specs = load_instruments(cfg / "instruments.yaml")
     ls = load_label_settings(cfg / "labeling.yaml")
+    ex = load_execution_settings(cfg / "execution.yaml")
+    if a.candidate:
+        ls, ex = apply_candidate(load_search_settings(cfg / "search.yaml"), a.candidate, ls, ex)
     vs = load_validation_settings(cfg / "validation.yaml")
     ms = load_model_settings(cfg / "models.yaml")
     ds = load_decision_settings(cfg / "decision.yaml")
@@ -108,7 +137,10 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
     max_hold = timedelta(hours=ls.max_hold_hours)
     equity0 = Decimal(vs.initial_equity_usdt)
 
-    out_dir = experiment_dir(root, configs_hash(cfg), clk.now())
+    tag = "_".join(
+        x for x in (a.candidate, f"shuffle{a.shuffle_labels}" if a.shuffle_labels else "") if x
+    )
+    out_dir = experiment_dir(root, configs_hash(cfg), clk.now(), tag)
     shutil.copytree(cfg, out_dir / "config")
     manifest = root / "data" / "manifest.json"
     meta = {
@@ -121,6 +153,10 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
         "stress": [str(s) for s in stresses],
         "symbols": symbols,
         "holdout_start": vs.holdout_start.isoformat(),
+        "shuffle_labels_seed": a.shuffle_labels,
+        "candidate": a.candidate,
+        "labeling": ls.model_dump(),
+        "execution": ex.model_dump(mode="json"),
         "note": "Holdout bu deneyde kullanılmadı.",
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -132,7 +168,7 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
     base_cost = CostModel(costs)
     for sym in symbols:
         b1h, b1m, fund, ft = load_symbol(root, sym, holdout)
-        labels = label_events(b1h, b1m, fund, ls, base_cost)
+        labels = label_events(b1h, b1m, fund, ls, base_cost, execution=ex)
         w = wide_events(labels, ft, b1h)
         feats = feature_columns(ft)
         wide.append(w)
@@ -145,6 +181,8 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
         )
         log.info("labels", symbol=sym, events=w.height, sec=round(time.monotonic() - t0, 1))
     events = research_events(pl.concat(wide).sort("symbol", "decision_time"), vs)
+    if a.shuffle_labels is not None:
+        events = shuffle_labels(events, a.shuffle_labels)
 
     per: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     reports = []
@@ -168,6 +206,7 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
                         limits=base.risk,
                         cost_settings=costs,
                         max_hold=max_hold,
+                        execution=ex,
                     )
                     per.setdefault((arm, str(st), seed), []).append(r)
             log.info("fold", seed=seed, fold=fold.index, sec=round(time.monotonic() - t0, 1))

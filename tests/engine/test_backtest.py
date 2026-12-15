@@ -12,6 +12,7 @@ from dtb.contracts.enums import Direction
 from dtb.costs.model import CostModel
 from dtb.engine.backtest import SymbolData, run_backtest
 from dtb.engine.decision import load_decision_settings
+from dtb.engine.execution import ExecutionSettings
 from tests.engine.helpers import SETTINGS, SPEC, T0
 
 D = Decimal
@@ -126,3 +127,23 @@ def test_funding_between_decision_and_entry_not_charged() -> None:
     assert len(trades) == 1
     assert trades[0].entry.time > T0 + timedelta(hours=1)
     assert trades[0].funding == 0
+
+
+def test_limit_execution_books_maker_entries() -> None:
+    bars = trend_bars(days=2)
+    res = run_backtest(
+        [SymbolData("BTCUSDT", signals(bars, 30, 0.9), bars, funding_df([]), SPEC)],
+        initial_equity=D(10000),
+        settings=DS,
+        limits=LIMITS,
+        cost=CostModel(SETTINGS),
+        use_meta=False,
+        max_hold=timedelta(hours=24),
+        execution=ExecutionSettings(
+            entry="limit", take_profit="limit", limit_window_minutes=15, limit_offset_bps=D(0)
+        ),
+    )
+    assert res.trades
+    for tr in res.trades:
+        assert tr.entry.is_maker
+        assert tr.entry.price == tr.entry.reference_price
