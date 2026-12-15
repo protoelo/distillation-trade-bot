@@ -13,10 +13,15 @@ D = Decimal
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_base_config_has_no_fees_yet() -> None:
+def test_base_config_vip0_fees() -> None:
+    # Binance USDⓈ-M Regular User (VIP 0) USDT: maker 0,0200%, taker 0,0500% (2026-12-15).
     s = load_cost_settings(ROOT / "config" / "costs.yaml")
-    assert s.maker_fee is None and s.taker_fee is None
+    assert s.maker_fee == D("0.0002") and s.taker_fee == D("0.0005")
     assert s.stress_multipliers == (D(1), D("1.5"), D(2))
+
+
+def test_missing_fees_rejected() -> None:
+    s = load_cost_settings(ROOT / "config" / "costs.yaml").model_copy(update={"maker_fee": None})
     with pytest.raises(CostConfigMissingError):
         CostModel(s)
 

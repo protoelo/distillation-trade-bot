@@ -1,7 +1,9 @@
 # Maliyet modeli. Oranlar kesir: 0.0005 = %0,05. bps = baz puan (1 bps = %0,01).
-# Komisyonlar Onur'dan bekleniyor; boşken backtest çalışmaz (CostConfigMissingError).
-maker_fee: null
-taker_fee: null
+# Komisyon: Binance USDⓈ-M "Regular User" (VIP 0), USDT marjlı, BNB indirimi YOK.
+# Kaynak: https://www.binance.com/en/fee/futureFee (2026-12-15 okundu): 0.0200% / 0.0500%.
+# Sayfadaki USDC/USD1 kampanyası (0 maker) kullanılmaz: semboller USDT marjlı.
+maker_fee: 0.0002
+taker_fee: 0.0005
 
 half_spread_bps: 0.5        # Tarihsel bid/ask yok → ihtiyatlı varsayım (plan Bölüm 03)
 slippage_bps: 1.0
