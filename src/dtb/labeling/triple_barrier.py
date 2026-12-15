@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from dtb.contracts.enums import Direction, Side
 from dtb.costs.model import CostModel
 from dtb.engine.execution import MARKET, ExecutionSettings
+from dtb.engine.instruments import InstrumentSpec
 
 I64 = npt.NDArray[np.int64]
 
@@ -203,24 +204,41 @@ class _Entry:
     maker: bool
 
 
-def _limit_level(m: MinuteArrays, t_ms: int, *, long: bool, ex: ExecutionSettings) -> int | None:
-    """Karar anındaki son kapanmış 1m kapanışından ölçekli limit (dolumu zorlaştıran yönde)."""
+def _px(price: Decimal, side: Side, spec: InstrumentSpec | None) -> Decimal:
+    """Backtest ile aynı: gerçekleşen fiyat tick'e aleyhe yuvarlanır (spec verildiyse)."""
+    return spec.round_price_adverse(price, side) if spec is not None else price
+
+
+def _limit_level(
+    m: MinuteArrays, t_ms: int, *, long: bool, ex: ExecutionSettings, spec: InstrumentSpec | None
+) -> int | None:
+    """Karar anındaki son kapanmış 1m kapanışından ölçekli limit (dolumu zorlaştıran yönde:
+    alış aşağı, satış yukarı; spec verildiyse tick ızgarasına, backtest ile aynı)."""
     j = int(np.searchsorted(m.open_ms, t_ms - 60_000, side="right")) - 1
     if j < 0:
         return None
     lvl = ex.limit_price(Decimal(int(m.close[j])), buy=long)
-    return math.floor(lvl) if long else math.ceil(lvl)
+    step = Decimal(1) if spec is None else spec.tick_size * m.scale
+    q = lvl / step
+    return int((math.floor(q) if long else math.ceil(q)) * step)
 
 
 def _entry(
-    m: MinuteArrays, first: int, t_ms: int, *, long: bool, cost: CostModel, ex: ExecutionSettings
+    m: MinuteArrays,
+    first: int,
+    t_ms: int,
+    *,
+    long: bool,
+    cost: CostModel,
+    ex: ExecutionSettings,
+    spec: InstrumentSpec | None,
 ) -> _Entry | int | None:
     """Giriş; limit pencerede dolmazsa limit seviyesi (int) döner, mum yoksa None."""
     if not ex.limit_entry:
         ref = int(m.open[first])
         side = Side.BUY if long else Side.SELL
-        return _Entry(first, ref, cost.execution_price(m.price(ref), side), maker=False)
-    lvl = _limit_level(m, t_ms, long=long, ex=ex)
+        return _Entry(first, ref, _px(cost.execution_price(m.price(ref), side), side, spec), False)
+    lvl = _limit_level(m, t_ms, long=long, ex=ex, spec=spec)
     if lvl is None:
         return None
     start_ms = t_ms + cost.latency_ms
@@ -258,6 +276,7 @@ def label_events(
     *,
     keep_incomplete: bool = False,
     execution: ExecutionSettings = MARKET,
+    spec: InstrumentSpec | None = None,
 ) -> pl.DataFrame:
     """Her karar anı × {long, short} için bir satır. σ henüz yoksa olay üretilmez.
 
@@ -283,7 +302,7 @@ def label_events(
         for direction in (Direction.LONG, Direction.SHORT):
             long = direction is Direction.LONG
             sign = 1 if long else -1
-            ent = _entry(m, first, t_ms, long=long, cost=cost, ex=execution)
+            ent = _entry(m, first, t_ms, long=long, cost=cost, ex=execution, spec=spec)
             if ent is None:
                 continue
             common = {"sigma": sigma, "stop_frac": stop_frac, "tp_frac": tp_frac}
@@ -318,10 +337,13 @@ def label_events(
                 continue
             p_in = ent.price
             maker_exit = execution.maker_take_profit and out.reason == "take_profit"
-            p_out = (
+            x_side = Side.SELL if long else Side.BUY
+            p_out = _px(
                 m.price(out.exit_ref)
                 if maker_exit
-                else cost.execution_price(m.price(out.exit_ref), Side.SELL if long else Side.BUY)
+                else cost.execution_price(m.price(out.exit_ref), x_side),
+                x_side,
+                spec,
             )
             gross = sign * (p_out - p_in) / p_in
             fees = cost.fee_rate(is_maker=ent.maker) + cost.fee_rate(is_maker=maker_exit) * (

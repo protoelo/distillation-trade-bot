@@ -182,7 +182,7 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
     base_cost = CostModel(costs)
     for sym in symbols:
         b1h, b1m, fund, ft = load_symbol(root, sym, holdout)
-        labels = label_events(b1h, b1m, fund, ls, base_cost, execution=ex)
+        labels = label_events(b1h, b1m, fund, ls, base_cost, execution=ex, spec=specs[sym])
         w = wide_events(labels, ft, b1h)
         feats = feature_columns(ft)
         wide.append(w)

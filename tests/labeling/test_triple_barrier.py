@@ -249,3 +249,30 @@ def test_funding_at_exact_exit_not_counted() -> None:
     kw = {"entry_ms": T0_MS + 60_000, "direction": 1, "entry_price": D(100)}
     assert _funding_return(f, m, exit_ms=T0_MS + 5 * 60_000, **kw) == 0  # type: ignore[arg-type]
     assert _funding_return(f, m, exit_ms=T0_MS + 6 * 60_000, **kw) == D("-0.01")  # type: ignore[arg-type]
+
+
+def test_label_prices_match_backtest_tick_rounding() -> None:
+    """spec verildiğinde etiket giriş/çıkış fiyatları backtest gibi tick'e aleyhe yuvarlanır."""
+    from dtb.engine.instruments import InstrumentSpec  # noqa: PLC0415
+
+    spec = InstrumentSpec(
+        symbol="BTCUSDT",
+        tick_size=D("0.1"),
+        step_size=D("0.001"),
+        min_qty=D("0.001"),
+        min_notional=D("5"),
+    )
+    df = scenario_with(spec)
+    long = df.filter(
+        (pl.col("decision_time") == T0 + timedelta(hours=4)) & (pl.col("direction") == "long")
+    ).row(0, named=True)
+    # 100 × (1 + 3 bps) = 100,03 → alışta yukarı 100,1; 100 × (1 − 3 bps) = 99,97 → satışta 99,9
+    assert long["entry_price"] == D("100.1")
+    assert long["exit_price"] == D("99.9")
+
+
+def scenario_with(spec: object) -> pl.DataFrame:
+    h = hourly(["100", "101", "100", "101", "100", "101", "100"])
+    m = minutes([("100", "100", "100", "100")] * (8 * 60))
+    f = parse_funding([], "BTCUSDT", scale=10)
+    return label_events(h, m, f, S, CostModel(SETTINGS), spec=spec)  # type: ignore[arg-type]
