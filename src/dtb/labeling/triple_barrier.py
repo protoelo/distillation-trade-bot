@@ -10,7 +10,7 @@ Her karar anı t (kapanmış 1h mumun available_at'i) için:
 - Net getiri (giriş notional'ına oran):
     r_net = yön × (P_çıkış − P_giriş)/P_giriş − komisyon_giriş − komisyon_çıkış + funding
   P_giriş, P_çıkış spread+kayma×stres uygulanmış fiyatlardır.
-  funding = −yön × Σ oran_k × (P_k / P_giriş), k: giriş < funding_time <= çıkış,
+  funding = −yön × Σ oran_k × (P_k / P_giriş), k: giriş < funding_time < çıkış,
   P_k: funding anındaki son kapanmış 1m kapanış fiyatı.
 - meta_label = 1 eğer r_net > 0; r_net == 0 ayrıca `is_zero` ile işaretlenir.
 
@@ -124,6 +124,7 @@ def scan_barriers(
     tp: int,
     deadline_ms: int,
     tp_strict: bool = False,
+    entry_intrabar: bool = False,
 ) -> BarrierOutcome:
     """entry_idx'ten itibaren ilk bariyer. Stop ve TP tam sayı ölçekli fiyatlardır.
     tp_strict: maker TP için seviyenin kesin geçilmesi gerekir (kuyruk ihtiyatı)."""
@@ -133,11 +134,19 @@ def scan_barriers(
     # tp_strict: lehte kesin geçiş (eşitlik dolum sayılmaz) → eşiği bir birim ileri kaydır.
     tp_eff = (tp + 1 if long else tp - 1) if tp_strict else tp
     tp_hits = hi >= tp_eff if long else lo <= tp_eff
+    tp_in_entry_bar = False
+    if entry_intrabar and tp_hits.size:
+        # Mum içi (limit) dolum: dolum mumunda TP kâr sayılmaz (sıra bilinmez); stop sayılır.
+        tp_in_entry_bar = bool(tp_hits[0])
+        tp_hits = tp_hits.copy()
+        tp_hits[0] = False
     i_stop = int(np.argmax(stop_hits)) if stop_hits.any() else -1
     i_tp = int(np.argmax(tp_hits)) if tp_hits.any() else -1
     if i_stop >= 0 and (i_tp < 0 or i_stop <= i_tp):
         k = entry_idx + i_stop
         o = int(m.open[k])
+        if entry_intrabar and i_stop == 0:
+            return BarrierOutcome(k, "stop", stop, ambiguous=tp_in_entry_bar)
         gapped = o <= stop if long else o >= stop
         return BarrierOutcome(k, "stop", o if gapped else stop, ambiguous=i_stop == i_tp)
     if i_tp >= 0:
@@ -174,7 +183,8 @@ def _funding_return(
 ) -> Decimal:
     f_ms, rates = funding.time_ms, funding.rates
     lo = int(np.searchsorted(f_ms, entry_ms, side="right"))
-    hi = int(np.searchsorted(f_ms, exit_ms, side="right"))
+    # Kural (backtest ile ortak): giriş < funding_time < çıkış. Çıkışla eşzamanlı funding sayılmaz.
+    hi = int(np.searchsorted(f_ms, exit_ms, side="left"))
     total = Decimal(0)
     for k in range(lo, hi):
         # Funding anındaki son KAPANMIŞ 1m mum: close_time < funding_time → open_time <= f − 60s
@@ -302,6 +312,7 @@ def label_events(
                 tp=tp,
                 deadline_ms=entry_ms + hold_ms,
                 tp_strict=execution.maker_take_profit,
+                entry_intrabar=ent.maker,
             )
             if out.reason == "end_of_data" and not keep_incomplete:
                 continue

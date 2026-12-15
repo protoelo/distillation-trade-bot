@@ -147,3 +147,49 @@ def test_limit_execution_books_maker_entries() -> None:
     for tr in res.trades:
         assert tr.entry.is_maker
         assert tr.entry.price == tr.entry.reference_price
+
+
+def test_pending_order_reserves_budget_and_hides_future_fill() -> None:
+    """Aynı anda iki sembol: ikinci karar ilk emrin dolumunu/komisyonunu görmez, ama bekleyen
+    emrin riskini bütçede görür. Gelecekteki mumu değiştirmek ikinci kararı değiştirmez."""
+    from dtb.engine import backtest as bt  # noqa: PLC0415
+
+    seen: list[tuple[Decimal, int]] = []
+    original = bt.decide  # type: ignore[attr-defined]
+
+    def spy(market, account, **kw):  # type: ignore[no-untyped-def]
+        if market.symbol == "ETHUSDT":
+            seen.append((account.equity, len(account.exposures)))
+        return original(market, account, **kw)
+
+    def run_with(first_open: str) -> tuple[Decimal, int]:
+        seen.clear()
+        b = trend_bars(days=1)
+        b2 = b.with_columns(
+            pl.when(pl.col("open_time") == T0 + timedelta(hours=1, minutes=1))
+            .then(pl.lit(D(first_open)).cast(pl.Decimal(38, 10)))
+            .otherwise(pl.col("open"))
+            .alias("open")
+        )
+        sig = signals(b, 2, 0.9)
+        eth = SPEC.model_copy(update={"symbol": "ETHUSDT"})
+        import unittest.mock as um  # noqa: PLC0415
+
+        with um.patch.object(bt, "decide", spy):
+            run_backtest(
+                [
+                    SymbolData("BTCUSDT", sig, b2, funding_df([]), SPEC),
+                    SymbolData("ETHUSDT", sig, b, funding_df([]), eth),
+                ],
+                initial_equity=D(10000),
+                settings=DS,
+                limits=LIMITS,
+                cost=CostModel(SETTINGS),
+                use_meta=False,
+                max_hold=timedelta(hours=24),
+            )
+        return seen[0]
+
+    a, b = run_with("100.6"), run_with("105")
+    assert a == b
+    assert a == (D(10000), 1)  # komisyon henüz yok; BTC bekleyen emri bütçede

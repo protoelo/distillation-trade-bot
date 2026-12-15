@@ -2,9 +2,11 @@
 
 - Karar anları: her sembolün hazırlanmış sinyal tablosu (decision_time artan).
 - Sembol başına en çok bir açık pozisyon; açıkken yeni sinyal yok sayılır.
-- Çıkış (stop / TP / zaman aşımı) giriş anında 1m yoldan hesaplanır; yol sonraki kararlara bağlı
-  değildir. Çıkışlar, funding ve kararlar zaman sırasıyla işlenir (aynı anda: çıkış → funding →
-  karar).
+- Karar anında yalnız bekleyen emir oluşur ve riski bütçeden ayrılır (bilinen notional ve stres
+  riskiyle). Dolum ya da ret kendi anında işlenir; komisyon ve pozisyon dolumda deftere yazılır.
+  Böylece bir sembolün gelecekteki dolumu başka sembolün o andaki kararını etkilemez.
+- Çıkış (stop / TP / zaman aşımı) dolum anında 1m yoldan hesaplanır; yol sonraki kararlara bağlı
+  değildir. Aynı anda sıra: çıkış → giriş sonucu → funding → karar; kararlar sembol sırasıyla.
 - Equity: nakit + açık pozisyonların son KAPANMIŞ 1m kapanışıyla değeri.
 - Gün/hafta sınırları UTC; kayıp limitleri ve drawdown Risk Governor'a bu değerlerle gider.
 Para hesapları Decimal; arama için 1m zaman damgaları numpy ms dizisinde tutulur.
@@ -114,55 +116,52 @@ def _week_start(t: datetime) -> datetime:
     return d - timedelta(days=d.weekday())
 
 
-def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur kalsın
-    data: list[SymbolData],
-    *,
-    initial_equity: Decimal,
-    settings: DecisionSettings,
-    limits: RiskLimits,
-    cost: CostModel,
-    use_meta: bool,
-    max_hold: timedelta,
-    execution: ExecutionSettings = MARKET,
-) -> BacktestResult:
-    ledger = Ledger()
-    by_sym = {d.symbol: d for d in data}
-    closes = {d.symbol: _Closes(d.bars_1m) for d in data}
-    seq = itertools.count()
-    # (zaman, öncelik, sıra, tür, yük): öncelik 0 çıkış, 1 funding, 2 karar
-    events: list[tuple[datetime, int, int, str, Any]] = []
-    for d in data:
-        for row in d.signals.iter_rows(named=True):
-            events.append((row["decision_time"], 2, next(seq), "decision", (d.symbol, row)))
-        for ft, rate in d.funding.select("funding_time", "funding_rate").iter_rows():
-            events.append((ft, 1, next(seq), "funding", (d.symbol, rate)))
-    heapq.heapify(events)
-    if not events:
-        return BacktestResult([], pl.DataFrame({"date": [], "equity": []}))
-    start = events[0][0]
-    ledger.deposit(start, initial_equity)
-    open_pos: dict[str, _Open] = {}
-    trades: list[TradeRecord] = []
-    skipped: dict[str, int] = {}
-    ambiguous = 0
-    peak = initial_equity
-    day_key = start.date()
-    day_start_eq = initial_equity
-    week_key = _week_start(start)
-    week_start_eq = initial_equity
-    daily: dict[Any, Decimal] = {}
-    tid = itertools.count(1)
+@dataclass
+class _Pending:
+    """Karar anında oluşturulmuş, henüz sonucu işlenmemiş giriş emri."""
 
-    def equity_at(t: datetime) -> Decimal:
+    direction: Direction
+    decision_time: datetime
+    intent_notional: Decimal  # karar anındaki referans fiyatla
+    stressed_risk: Decimal
+
+
+class _Book:
+    """Ledger + açık pozisyonlar + bekleyen emirler; yalnız işlenmiş olayların bilgisini taşır."""
+
+    def __init__(self, closes: dict[str, _Closes]) -> None:
+        self.ledger = Ledger()
+        self.closes = closes
+        self.open: dict[str, _Open] = {}
+        self.pending: dict[str, _Pending] = {}
+        self._tid = itertools.count(1)
+
+    def busy(self, sym: str) -> bool:
+        return sym in self.open or sym in self.pending
+
+    def equity_at(self, t: datetime) -> Decimal:
         marks: dict[str, Decimal] = {}
-        for s, p in open_pos.items():
-            c = closes[s].at(t)
+        for s, p in self.open.items():
+            c = self.closes[s].at(t)
             marks[s] = c if c is not None else p.entry.price
-        return ledger.equity(marks)
+        return self.ledger.equity(marks)
 
-    def book(sym: str, f: SimFill) -> None:
-        n = next(tid)
-        ledger.apply_fill(
+    def exposures(self) -> tuple[Exposure, ...]:
+        # Bekleyen emirler karar anında bilinen notional ve stres riskiyle bütçeden düşülür.
+        return tuple(
+            [
+                Exposure(s, p.direction, p.entry.notional, p.stressed_risk)
+                for s, p in self.open.items()
+            ]
+            + [
+                Exposure(s, p.direction, p.intent_notional, p.stressed_risk)
+                for s, p in self.pending.items()
+            ]
+        )
+
+    def book(self, sym: str, f: SimFill) -> None:
+        n = next(self._tid)
+        self.ledger.apply_fill(
             Fill(
                 client_order_id=f"bt-{n}",
                 trade_id=str(n),
@@ -177,14 +176,64 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             )
         )
 
+
+def _bump(counter: dict[str, int], key: str) -> None:
+    counter[key] = counter.get(key, 0) + 1
+
+
+def _skip_key(res: Any) -> str:
+    key = res.no_trade.value if res.no_trade else "unknown"
+    if res.risk_reasons:
+        key += ":" + "+".join(sorted(r.value for r in res.risk_reasons))
+    return key
+
+
+def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur kalsın
+    data: list[SymbolData],
+    *,
+    initial_equity: Decimal,
+    settings: DecisionSettings,
+    limits: RiskLimits,
+    cost: CostModel,
+    use_meta: bool,
+    max_hold: timedelta,
+    execution: ExecutionSettings = MARKET,
+) -> BacktestResult:
+    by_sym = {d.symbol: d for d in data}
+    bk = _Book({d.symbol: _Closes(d.bars_1m) for d in data})
+    seq = itertools.count()
+    # (zaman, öncelik, sıra, tür, yük). Aynı anda: çıkış → giriş sonucu → funding → karar.
+    # Aynı andaki kararlar `data` sırasıyla (sembol sırası) deterministik işlenir.
+    events: list[tuple[datetime, int, int, str, Any]] = []
+    for d in data:
+        for row in d.signals.iter_rows(named=True):
+            events.append((row["decision_time"], 3, next(seq), "decision", (d.symbol, row)))
+        for ft, rate in d.funding.select("funding_time", "funding_rate").iter_rows():
+            events.append((ft, 2, next(seq), "funding", (d.symbol, rate)))
+    heapq.heapify(events)
+    if not events:
+        return BacktestResult([], pl.DataFrame({"date": [], "equity": []}))
+    start = events[0][0]
+    bk.ledger.deposit(start, initial_equity)
+    trades: list[TradeRecord] = []
+    skipped: dict[str, int] = {}
+    ambiguous = 0
+    peak = initial_equity
+    day_key = start.date()
+    day_start_eq = initial_equity
+    week_key = _week_start(start)
+    week_start_eq = initial_equity
+    daily: dict[Any, Decimal] = {}
+    t = start
+
     while events:
         t, _, _, kind, payload = heapq.heappop(events)
         if kind == "exit":
             sym = payload
-            pos = open_pos.pop(sym)
-            before = ledger.cash
-            book(sym, pos.exit.fill)
-            pnl = ledger.cash - before - pos.entry.commission
+            pos = bk.open.pop(sym)
+            before = bk.ledger.cash
+            bk.book(sym, pos.exit.fill)
+            pnl = bk.ledger.cash - before - pos.entry.commission
             trades.append(
                 TradeRecord(
                     sym, pos.direction, pos.decision_time, pos.entry, pos.exit, pnl, pos.funding
@@ -192,39 +241,49 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             )
             ambiguous += int(pos.exit.ambiguous)
             continue
+        if kind == "entry":
+            # Giriş sonucu (dolum veya ret) ancak gerçekleştiği anda deftere ve duruma yansır.
+            sym, result, exit_ev = payload
+            pend = bk.pending.pop(sym)
+            if exit_ev is None:
+                _bump(skipped, f"entry_{result.reason.value}")
+                continue
+            bk.book(sym, result)
+            bk.open[sym] = _Open(
+                pend.direction, pend.decision_time, result, exit_ev, pend.stressed_risk
+            )
+            heapq.heappush(events, (exit_ev.fill.time, 0, next(seq), "exit", sym))
+            continue
         if kind == "funding":
             sym, rate = payload
-            # Pozisyon yalnız giriş dolumu funding anından önceyse funding öder/alır
-            # (karar ile gecikmeli giriş arasındaki funding sayılmaz; etiketlemeyle aynı kural).
-            if sym in open_pos and open_pos[sym].entry.time < t:
-                mark = closes[sym].at(t)
+            # Pozisyon yalnız giriş dolumu funding anından önceyse ve çıkış funding'den sonraysa
+            # funding öder/alır: giriş < funding < çıkış (etiketlemeyle aynı kural).
+            if sym in bk.open and bk.open[sym].entry.time < t:
+                mark = bk.closes[sym].at(t)
                 if mark is None:
                     raise ValueError(f"{sym} funding anında fiyat yok: {t}")
-                amt = ledger.apply_funding(t, sym, mark, rate, f"funding-{sym}-{t.isoformat()}")
-                open_pos[sym].funding += amt
+                amt = bk.ledger.apply_funding(t, sym, mark, rate, f"funding-{sym}-{t.isoformat()}")
+                bk.open[sym].funding += amt
             continue
         # karar
         sym, row = payload
-        eq = equity_at(t)
+        eq = bk.equity_at(t)
         peak = max(peak, eq)
         if t.date() != day_key:
             daily[day_key] = eq
             day_key, day_start_eq = t.date(), eq
         if _week_start(t) != week_key:
             week_key, week_start_eq = _week_start(t), eq
-        if sym in open_pos:
-            skipped["position_open"] = skipped.get("position_open", 0) + 1
+        if bk.busy(sym):
+            _bump(skipped, "position_open")
             continue
         d = by_sym[sym]
-        exposures = tuple(
-            Exposure(s, p.direction, p.entry.notional, p.stressed_risk) for s, p in open_pos.items()
-        )
         account = AccountState(
             equity=eq,
             peak_equity=peak,
             day_start_equity=day_start_eq,
             week_start_equity=week_start_eq,
-            exposures=exposures,
+            exposures=bk.exposures(),
         )
         m = MarketInputs(
             symbol=sym,
@@ -243,30 +302,33 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             m, account, settings=settings, limits=limits, cost=cost, spec=d.spec, use_meta=use_meta
         )
         if res.intent is None:
-            key = res.no_trade.value if res.no_trade else "unknown"
-            skipped[key] = skipped.get(key, 0) + 1
+            _bump(skipped, _skip_key(res))
             continue
         intent = res.intent
         long = intent.direction is Direction.LONG
+        # Emir yolu 1m mumlardan önceden hesaplanır, ama sonucu yalnız kendi zamanında işlenir
+        # (dolum anı ya da ret anı); bu arada başka kararlar yalnız bekleyen emri görür.
         if execution.limit_entry:
+            window = timedelta(minutes=execution.limit_window_minutes)
             entry = simulate_limit_entry(
                 d.bars_1m,
                 t,
                 intent.direction,
                 intent.qty,
                 limit_price=execution.limit_price(row["reference_price"], buy=long),
-                window=timedelta(minutes=execution.limit_window_minutes),
+                window=window,
                 spec=d.spec,
                 cost=cost,
             )
+            resolve_at = t + timedelta(milliseconds=cost.latency_ms) + window
         else:
             entry = simulate_market_entry(
                 d.bars_1m, t, intent.direction, intent.qty, spec=d.spec, cost=cost
             )
+            resolve_at = t + timedelta(milliseconds=cost.latency_ms)
+        bk.pending[sym] = _Pending(intent.direction, t, intent.notional, intent.stressed_risk)
         if not isinstance(entry, SimFill):
-            skipped[f"entry_{entry.reason.value}"] = (
-                skipped.get(f"entry_{entry.reason.value}", 0) + 1
-            )
+            heapq.heappush(events, (resolve_at, 1, next(seq), "entry", (sym, entry, None)))
             continue
         sf, tf = Decimal(repr(row["stop_frac"])), Decimal(repr(row["tp_frac"]))
         stop = entry.reference_price * (1 - sf if long else 1 + sf)
@@ -281,11 +343,10 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             spec=d.spec,
             cost=cost,
             maker_take_profit=execution.maker_take_profit,
+            entry_intrabar=execution.limit_entry,
         )
-        book(sym, entry)
-        open_pos[sym] = _Open(intent.direction, t, entry, ex, intent.stressed_risk)
-        heapq.heappush(events, (ex.fill.time, 0, next(seq), "exit", sym))
-    daily[day_key] = equity_at(t)
+        heapq.heappush(events, (entry.time, 1, next(seq), "entry", (sym, entry, ex)))
+    daily[day_key] = bk.equity_at(t)
     eq_df = pl.DataFrame(
         {"date": list(daily.keys()), "equity": [float(v) for v in daily.values()]}
     ).sort("date")

@@ -149,6 +149,29 @@ def simulate_limit_entry(
     return SimFill(t, side, q, px, px, cost.commission(q * px, is_maker=True), is_maker=True)
 
 
+def _tp_hit(h: Decimal, lo: Decimal, tp: Decimal | None, *, long: bool, strict: bool) -> bool:
+    if tp is None:
+        return False
+    if strict:
+        return bool(h > tp) if long else bool(lo < tp)
+    return bool(h >= tp) if long else bool(lo <= tp)
+
+
+def _tp_fill(  # noqa: PLR0917 — iç yardımcı, tek çağıran simulate_exit
+    t: datetime,
+    side: Side,
+    qty: Decimal,
+    tp: Decimal,
+    maker: bool,
+    spec: InstrumentSpec,
+    cost: CostModel,
+) -> SimFill:
+    if not maker:
+        return _fill(t, side, qty, tp, spec=spec, cost=cost)
+    px = spec.round_price_adverse(tp, side)
+    return SimFill(t, side, qty, tp, px, cost.commission(qty * px, is_maker=True), is_maker=True)
+
+
 def simulate_exit(
     bars_1m: pl.DataFrame,
     entry: SimFill,
@@ -160,10 +183,13 @@ def simulate_exit(
     spec: InstrumentSpec,
     cost: CostModel,
     maker_take_profit: bool = False,
+    entry_intrabar: bool = False,
 ) -> ExitEvent:
     """Girişten sonra ilk tetiklenen çıkış.
 
-    Giriş mumu dahil taranır (giriş açılışta olduğu için o mumun high/low'u girişten sonradır).
+    Market girişte giriş mumu dahil taranır (giriş açılışta olduğu için o mumun high/low'u
+    girişten sonradır). Mum içi (limit) girişte `entry_intrabar=True`: dolum mumunda TP sayılmaz,
+    stop seviyesinden işlenir (TP de görüldüyse ambiguous).
     Zaman aşımı: open_time >= deadline olan ilk mumun açılışından çıkılır.
     """
     long = direction is Direction.LONG
@@ -180,10 +206,16 @@ def simulate_exit(
                 ExitReason.TIMEOUT, _fill(t, side, entry.qty, o, spec=spec, cost=cost), False
             )
         stop_hit = lo <= stop_price if long else h >= stop_price
-        if maker_take_profit:  # kuyruk ihtiyatı: seviye kesin geçilmeli
-            tp_hit = take_profit is not None and (h > take_profit if long else lo < take_profit)
-        else:
-            tp_hit = take_profit is not None and (h >= take_profit if long else lo <= take_profit)
+        if entry_intrabar and t == entry.time:
+            # Dolum mum içinde: high/low'un dolumdan önce mi sonra mı olduğu bilinmez. TP bu mumda
+            # kâr sayılmaz (yalnız işaretlenir); stop ihtiyatla seviyesinden işlenir.
+            tp_seen = _tp_hit(h, lo, take_profit, long=long, strict=True)
+            if stop_hit:
+                fill = _fill(t, side, entry.qty, stop_price, spec=spec, cost=cost)
+                return ExitEvent(ExitReason.STOP, fill, ambiguous=tp_seen)
+            continue
+        # Maker TP'de kuyruk ihtiyatı: seviye kesin geçilmeli.
+        tp_hit = _tp_hit(h, lo, take_profit, long=long, strict=maker_take_profit)
         if stop_hit:
             gapped = o <= stop_price if long else o >= stop_price
             ref = o if gapped else stop_price
@@ -191,19 +223,7 @@ def simulate_exit(
             return ExitEvent(ExitReason.STOP, fill, ambiguous=tp_hit)
         if tp_hit and take_profit is not None:
             # TP lehte gap'te bile seviyeden dolar (ihtiyatlı: fazladan kazanç sayılmaz).
-            if maker_take_profit:
-                px = spec.round_price_adverse(take_profit, side)
-                fill = SimFill(
-                    t,
-                    side,
-                    entry.qty,
-                    take_profit,
-                    px,
-                    cost.commission(entry.qty * px, is_maker=True),
-                    is_maker=True,
-                )
-            else:
-                fill = _fill(t, side, entry.qty, take_profit, spec=spec, cost=cost)
+            fill = _tp_fill(t, side, entry.qty, take_profit, maker_take_profit, spec, cost)
             return ExitEvent(ExitReason.TAKE_PROFIT, fill, ambiguous=False)
     last = window.tail(1) if window.height else bars_1m.tail(1)
     if last.height == 0:

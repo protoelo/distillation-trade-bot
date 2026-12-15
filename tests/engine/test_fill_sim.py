@@ -223,3 +223,27 @@ def test_maker_take_profit_exit() -> None:
     assert ev.fill.time == T0 + timedelta(minutes=2)  # 102'ye dokunmak yetmez, geçmeli
     assert (ev.fill.price, ev.fill.is_maker) == (D(102), True)
     assert ev.fill.commission == D(2) * D(102) * D("0.0002")
+
+
+def test_intrabar_entry_ignores_tp_in_fill_bar_but_counts_stop() -> None:
+    e = entry()
+    params = {
+        "stop_price": D(98),
+        "take_profit": D(102),
+        "deadline": T0 + timedelta(minutes=4),
+        "spec": SPEC,
+        "cost": zero_cost(),
+        "entry_intrabar": True,
+    }
+    # Dolum mumunda TP görülse de kâr sayılmaz; sonraki mumlarda TP yoksa zaman aşımı.
+    b = bars([FLAT, ("100", "103", "99.5", "100"), FLAT, FLAT, FLAT])
+    ev = simulate_exit(b, e, Direction.LONG, **params)  # type: ignore[arg-type]
+    assert ev.reason is ExitReason.TIMEOUT
+    # Dolum mumunda stop görülürse stop seviyesinden çıkılır; TP de görüldüyse belirsiz.
+    b2 = bars([FLAT, ("100", "103", "97", "100"), FLAT, FLAT, FLAT])
+    ev2 = simulate_exit(b2, e, Direction.LONG, **params)  # type: ignore[arg-type]
+    assert (ev2.reason, ev2.fill.price, ev2.ambiguous) == (ExitReason.STOP, D(98), True)
+    # Bir sonraki mumda TP normal sayılır.
+    b3 = bars([FLAT, FLAT, ("100", "103", "100", "100"), FLAT, FLAT])
+    ev3 = simulate_exit(b3, e, Direction.LONG, **params)  # type: ignore[arg-type]
+    assert ev3.reason is ExitReason.TAKE_PROFIT

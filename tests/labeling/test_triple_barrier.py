@@ -13,8 +13,10 @@ from dtb.costs.model import CostModel
 from dtb.data.parse import parse_funding, parse_klines
 from dtb.engine.execution import ExecutionSettings
 from dtb.labeling.triple_barrier import (
+    FundingArrays,
     LabelSettings,
     MinuteArrays,
+    _funding_return,
     label_events,
     load_label_settings,
     scan_barriers,
@@ -220,3 +222,30 @@ def test_limit_entry_fill_and_no_fill_hand_case() -> None:
     assert short["exit_reason"] == "no_fill"
     assert short["net_ret"] == 0 and short["meta_label"] == 0
     assert short["label_end_time"] == T0 + timedelta(hours=5, minutes=15, seconds=2)
+
+
+def test_scan_intrabar_entry_bar() -> None:
+    m = arrays([("101", "103", "99.5", "99.7"), ("99.7",) * 4, ("99.7",) * 4])
+    out = scan_barriers(
+        m, 0, long=True, stop=9800, tp=10200, deadline_ms=T0_MS + 2 * 60_000, entry_intrabar=True
+    )
+    assert out.reason == "timeout"  # dolum mumundaki 103 kâr sayılmadı
+    m2 = arrays([("101", "103", "97", "99.7"), ("99.7",) * 4])
+    out2 = scan_barriers(
+        m2, 0, long=True, stop=9800, tp=10200, deadline_ms=T0_MS + 60_000, entry_intrabar=True
+    )
+    assert (out2.reason, out2.exit_ref, out2.ambiguous) == ("stop", 9800, True)
+
+
+def test_funding_at_exact_exit_not_counted() -> None:
+    m = MinuteArrays.from_frame(minutes([("100", "100", "100", "100")] * 10), 100)
+    f = FundingArrays.from_frame(
+        parse_funding(
+            [{"symbol": "BTCUSDT", "fundingRate": "0.01", "fundingTime": T0_MS + 5 * 60_000}],
+            "BTCUSDT",
+            scale=10,
+        )
+    )
+    kw = {"entry_ms": T0_MS + 60_000, "direction": 1, "entry_price": D(100)}
+    assert _funding_return(f, m, exit_ms=T0_MS + 5 * 60_000, **kw) == 0  # type: ignore[arg-type]
+    assert _funding_return(f, m, exit_ms=T0_MS + 6 * 60_000, **kw) == D("-0.01")  # type: ignore[arg-type]
