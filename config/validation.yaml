@@ -1,0 +1,9 @@
+# Doğrulama protokolü (plan Bölüm 07). Testten önce sabitlenir.
+research_start: 2020-03-01      # Özellik ısınması (en uzun pencere 168h) + σ için pay
+holdout_start: 2026-06-01       # Son holdout: yalnız run_final_holdout() ile, bir kez açılır
+outer_folds: 6                  # Araştırma döneminin sonundaki ardışık test blokları
+min_train_days: 365
+inner_folds: 3                  # Eğitim içi walk-forward (OOF ve eşik seçimi)
+embargo_hours: 24               # Test bitişinden sonra eğitimden çıkarılan süre (sonraki fold'lar için)
+teacher_horizon_hours: 12       # HMM sınırlı ufuk h; purge'a eklenir
+seeds: [11, 23, 37, 41, 53]     # Stokastik modeller için en az 5 seed
