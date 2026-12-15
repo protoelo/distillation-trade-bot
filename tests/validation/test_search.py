@@ -74,3 +74,14 @@ def test_pbo_extremes() -> None:
     assert 0.2 <= res.pbo <= 0.8
     with pytest.raises(ValueError):
         pbo_cscv(noise[:5])
+
+
+def test_align_matches_by_calendar_day_not_position() -> None:
+    from dtb.validation.run_search import _align  # noqa: PLC0415
+
+    a = (["2024-01-01", "2024-01-02", "2024-01-03"], np.array([0.01, 0.02]))
+    b = (["2024-01-02", "2024-01-03", "2024-01-04"], np.array([0.03, 0.04]))
+    m = _align([a, b])
+    # Ortak gün yalnız 2024-01-03: a'nın 2. getirisi, b'nin 1. getirisi.
+    assert m.shape == (1, 2)
+    assert m[0].tolist() == [0.02, 0.03]

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -31,7 +32,7 @@ import structlog
 
 from dtb.config.settings import RiskLimits
 from dtb.costs.model import CostModel, CostSettings
-from dtb.engine.backtest import SymbolData, run_backtest
+from dtb.engine.backtest import BlockParams, SymbolData, run_backtest
 from dtb.engine.decision import DecisionSettings
 from dtb.engine.execution import MARKET, ExecutionSettings
 from dtb.engine.instruments import InstrumentSpec
@@ -515,6 +516,26 @@ def fold_signals(
     return out, report
 
 
+def _arm_settings(ds: DecisionSettings, arm: str) -> DecisionSettings:
+    kelly = ARM_SPECS[arm].kelly
+    return ds.model_copy(
+        update={"sizing": ds.sizing.model_copy(update={"mode": "kelly" if kelly else "fixed"})}
+    )
+
+
+def _result(res: Any, initial_equity: Decimal) -> dict[str, Any]:
+    eq = res.daily_equity["equity"].to_numpy()
+    dates = [d.isoformat() for d in res.daily_equity["date"].to_list()]
+    pnl = np.array([float(t.pnl + t.funding) for t in res.trades])
+    out: dict[str, Any] = {"skipped": res.skipped, "ambiguous_exits": res.ambiguous_exits}
+    if eq.size >= 1:
+        out["metrics"] = asdict(summarize(np.concatenate([[float(initial_equity)], eq]), pnl))
+    out["trade_pnl_frac"] = (pnl / float(initial_equity)).tolist()
+    out["dates"] = dates  # günlük özsermaye noktalarının takvim günleri (UTC)
+    out["daily_equity"] = [float(initial_equity), *eq.tolist()]
+    return out
+
+
 def backtest_arm(
     arm_sig: ArmSignal,
     inputs: dict[str, SymbolInputs],
@@ -529,59 +550,82 @@ def backtest_arm(
     max_hold: timedelta,
     execution: ExecutionSettings = MARKET,
 ) -> dict[str, Any]:
-    spec = ARM_SPECS[arm]
-    ds_arm = ds.model_copy(
-        update={"sizing": ds.sizing.model_copy(update={"mode": "kelly" if spec.kelly else "fixed"})}
+    """Bağımsız blok: tek fold, kendi başlangıç sermayesi ve zirvesi (karşılaştırma raporu)."""
+    return backtest_account(
+        [(fold, arm_sig)],
+        inputs,
+        arm,
+        stress=stress,
+        initial_equity=initial_equity,
+        ds=ds,
+        limits=limits,
+        cost_settings=cost_settings,
+        max_hold=max_hold,
+        execution=execution,
+    ) | {"fold": fold.index}
+
+
+def backtest_account(
+    blocks: list[tuple[Fold, ArmSignal]],
+    inputs: dict[str, SymbolInputs],
+    arm: str,
+    *,
+    stress: Decimal,
+    initial_equity: Decimal,
+    ds: DecisionSettings,
+    limits: RiskLimits,
+    cost_settings: CostSettings,
+    max_hold: timedelta,
+    execution: ExecutionSettings = MARKET,
+    block_exec: Sequence[tuple[ExecutionSettings | None, timedelta | None]] | None = None,
+) -> dict[str, Any]:
+    """Tek hesap: verilen blokların sinyalleri tek akışta; sermaye, zirve, açık pozisyonlar ve
+    gün/hafta limitleri bloklar boyunca taşınır. Her blok kendi modelinin payoff'unu kullanır."""
+    order = sorted(range(len(blocks)), key=lambda i: blocks[i][0].test_start)
+    blocks = [blocks[i] for i in order]
+    if block_exec is not None:
+        block_exec = [block_exec[i] for i in order]  # sıralı kopya
+    first, last = blocks[0][0], blocks[-1][0]
+    longest = max([max_hold, *[h for _, h in block_exec or [] if h is not None]])
+    end = last.test_end + longest + timedelta(hours=2)
+    schedule = tuple(
+        BlockParams(f.test_start, a.payoff_long, a.payoff_short, a.n_calibration, exe, hold)
+        for (f, a), (exe, hold) in zip(
+            blocks, block_exec or [(None, None)] * len(blocks), strict=True
+        )
     )
-    sig = arm_sig.signals
     data = []
     for sym, inp in inputs.items():
-        s = sig.filter(pl.col("symbol") == sym).rename({"sigma": "sigma_1h"}).drop("symbol")
-        end = fold.test_end + max_hold + timedelta(hours=2)
-        # Bir saat önceden başla: test başındaki funding/değerleme için son kapanmış mum gerekir.
+        s = pl.concat(
+            [a.signals.filter(pl.col("symbol") == sym) for _, a in blocks],
+            how="diagonal_relaxed",
+        )
+        s = s.rename({"sigma": "sigma_1h"}).drop("symbol").sort("decision_time")
+        # Bir saat önceden başla: blok başındaki funding/değerleme için son kapanmış mum gerekir.
         bars = inp.bars_1m.filter(
-            (pl.col("open_time") >= fold.test_start - timedelta(hours=1))
+            (pl.col("open_time") >= first.test_start - timedelta(hours=1))
             & (pl.col("open_time") < end)
         )
         fund = inp.funding.filter(
-            (pl.col("funding_time") >= fold.test_start) & (pl.col("funding_time") < end)
+            (pl.col("funding_time") >= first.test_start) & (pl.col("funding_time") < end)
         )
-        data.append(
-            SymbolData(
-                sym,
-                s,
-                bars,
-                fund,
-                inp.spec,
-                arm_sig.payoff_long,
-                arm_sig.payoff_short,
-                arm_sig.n_calibration,
-            )
-        )
+        data.append(SymbolData(sym, s, bars, fund, inp.spec, blocks=schedule))
     res = run_backtest(
         data,
         initial_equity=initial_equity,
-        settings=ds_arm,
+        settings=_arm_settings(ds, arm),
         limits=limits,
         cost=CostModel(cost_settings, stress),
-        use_meta=spec.meta,
+        use_meta=ARM_SPECS[arm].meta,
         max_hold=max_hold,
         execution=execution,
     )
-    eq = res.daily_equity["equity"].to_numpy()
-    pnl = np.array([float(t.pnl + t.funding) for t in res.trades])
-    out: dict[str, Any] = {
+    return {
         "arm": arm,
-        "fold": fold.index,
+        "folds": [f.index for f, _ in blocks],
         "stress": float(stress),
-        "skipped": res.skipped,
-        "ambiguous_exits": res.ambiguous_exits,
+        **_result(res, initial_equity),
     }
-    if eq.size >= 2:
-        out["metrics"] = asdict(summarize(np.concatenate([[float(initial_equity)], eq]), pnl))
-    out["trade_pnl_frac"] = (pnl / float(initial_equity)).tolist()
-    out["daily_equity"] = [float(initial_equity), *eq.tolist()]
-    return out
 
 
 def git_commit(repo: Path) -> str:
@@ -619,6 +663,7 @@ __all__ = [
     "ArmSignal",
     "ResearchContext",
     "SymbolInputs",
+    "backtest_account",
     "backtest_arm",
     "configs_hash",
     "experiment_dir",

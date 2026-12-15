@@ -193,3 +193,21 @@ def test_pending_order_reserves_budget_and_hides_future_fill() -> None:
     a, b = run_with("100.6"), run_with("105")
     assert a == b
     assert a == (D(10000), 1)  # komisyon henüz yok; BTC bekleyen emri bütçede
+
+
+def test_daily_equity_written_on_exit_day_not_last_decision_day() -> None:
+    """Son karardan sonraki günlerde kapanan işlem, kapanış gününün özsermayesine yazılır."""
+    bars = trend_bars(days=3)
+    res = run_backtest(
+        [SymbolData("BTCUSDT", signals(bars, 2, 0.9), bars, funding_df([]), SPEC)],
+        initial_equity=D(10000),
+        settings=DS,
+        limits=LIMITS,
+        cost=CostModel(SETTINGS),
+        use_meta=False,
+        max_hold=timedelta(hours=40),
+    )
+    tr = res.trades[0]
+    dates = res.daily_equity["date"].to_list()
+    assert tr.exit.fill.time.date() in dates
+    assert dates == sorted(set(dates))

@@ -33,12 +33,14 @@ from dtb.engine.instruments import load_instruments
 from dtb.features.engine import feature_columns
 from dtb.labeling.triple_barrier import label_events, load_label_settings
 from dtb.models.settings import load_model_settings
-from dtb.validation.folds import load_validation_settings, outer_folds, research_events
+from dtb.validation.folds import Fold, load_validation_settings, outer_folds, research_events
 from dtb.validation.metrics import summarize
 from dtb.validation.research import (
     ARMS,
+    ArmSignal,
     ResearchContext,
     SymbolInputs,
+    backtest_account,
     backtest_arm,
     configs_hash,
     experiment_dir,
@@ -101,7 +103,9 @@ def shuffle_labels(events: pl.DataFrame, seed: int) -> pl.DataFrame:
 
 
 def chain(per_fold: list[dict[str, Any]], initial: float) -> dict[str, Any] | None:
-    """Fold'ların günlük getirilerini zincirleyip tüm araştırma dönemi metriklerini üretir."""
+    """BAĞIMSIZ blokların günlük getirilerini zincirler (her blok kendi sermayesi ve zirvesiyle
+    koşulmuştur). Karşılaştırma içindir; tek hesap sonucu değildir: blok başında zirve ve risk
+    limitleri sıfırlandığı için düşüş %10 durdurma eşiğini aşabilir. Tek hesap: backtest_account."""
     eq = [initial]
     pnl: list[float] = []
     for r in sorted(per_fold, key=lambda x: x["fold"]):
@@ -175,6 +179,14 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
+    common: dict[str, Any] = {
+        "initial_equity": equity0,
+        "ds": ds,
+        "limits": base.risk,
+        "cost_settings": costs,
+        "max_hold": max_hold,
+        "execution": ex,
+    }
     t0 = time.monotonic()
     inputs: dict[str, SymbolInputs] = {}
     wide = []
@@ -204,44 +216,57 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
         events = shuffle_labels(events, a.shuffle_labels)
 
     per: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+    account: dict[tuple[str, str, int], dict[str, Any]] = {}
     reports = []
+    sig_dir = out_dir / "signals"
+    sig_dir.mkdir()
+    payoffs: dict[str, Any] = {}
     for seed in seeds:
         ctx = ResearchContext(feats=feats, ms=ms, seed=seed, symbols=symbols, label_span=span)
+        by_arm: dict[str, list[tuple[Fold, ArmSignal]]] = {}
         for fold in folds:
             sigs, rep = fold_signals(events, fold, vs, ds, ctx)
             reports.append({"seed": seed, **rep})
             for arm, sig in sigs.items():
                 if arm == "A" and seed != seeds[0]:
                     continue  # momentum seed'den bağımsız
+                by_arm.setdefault(arm, []).append((fold, sig))
+                key = f"{seed}_{arm}_{fold.index}"
+                sig.signals.write_parquet(sig_dir / f"{key}.parquet")
+                payoffs[key] = {
+                    "long": asdict(sig.payoff_long) if sig.payoff_long else None,
+                    "short": asdict(sig.payoff_short) if sig.payoff_short else None,
+                    "n_calibration": sig.n_calibration,
+                }
                 for st in stresses:
-                    r = backtest_arm(
-                        sig,
-                        inputs,
-                        fold,
-                        arm,
-                        stress=st,
-                        initial_equity=equity0,
-                        ds=ds,
-                        limits=base.risk,
-                        cost_settings=costs,
-                        max_hold=max_hold,
-                        execution=ex,
-                    )
+                    r = backtest_arm(sig, inputs, fold, arm, stress=st, **common)
                     per.setdefault((arm, str(st), seed), []).append(r)
             log.info("fold", seed=seed, fold=fold.index, sec=round(time.monotonic() - t0, 1))
             (out_dir / "fold_reports.json").write_text(
                 json.dumps(reports, indent=2, default=str), encoding="utf-8"
             )
+        for arm, blocks in by_arm.items():
+            for st in stresses:
+                account[(arm, str(st), seed)] = backtest_account(
+                    blocks, inputs, arm, stress=st, **common
+                )
+    (sig_dir / "payoffs.json").write_text(json.dumps(payoffs, indent=2), encoding="utf-8")
 
     results = []
     for (arm, st, seed), rs in sorted(per.items()):
+        acc = account.get((arm, st, seed), {})
         results.append(
             {
                 "arm": arm,
                 "stress": st,
                 "seed": seed,
-                "chained": chain(rs, float(equity0)),
-                "folds": [{k: v for k, v in r.items() if k != "daily_equity"} for r in rs],
+                # Tek hesap: sermaye/zirve/limitler bloklar boyunca taşınır (asıl sonuç).
+                "account": {k: v for k, v in acc.items() if k not in ("daily_equity", "dates")},
+                # Bağımsız blokların zincirlenmesi: karşılaştırma için; tek hesap DEĞİLDİR.
+                "independent_chain": chain(rs, float(equity0)),
+                "folds": [
+                    {k: v for k, v in r.items() if k not in ("daily_equity", "dates")} for r in rs
+                ],
             }
         )
     (out_dir / "results.json").write_text(
@@ -249,7 +274,19 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
     )
     with (out_dir / "daily_equity.json").open("w", encoding="utf-8") as fh:
         json.dump(
-            {f"{a}|{s}|{sd}": [r["daily_equity"] for r in rs] for (a, s, sd), rs in per.items()},
+            {
+                f"{a}|{s}|{sd}": {
+                    "account": {
+                        "dates": account.get((a, s, sd), {}).get("dates", []),
+                        "equity": account.get((a, s, sd), {}).get("daily_equity", []),
+                    },
+                    "folds": {
+                        str(r["fold"]): {"dates": r["dates"], "equity": r["daily_equity"]}
+                        for r in rs
+                    },
+                }
+                for (a, s, sd), rs in per.items()
+            },
             fh,
         )
     log.info("done", dir=str(out_dir), arms=list(ARMS), sec=round(time.monotonic() - t0, 1))

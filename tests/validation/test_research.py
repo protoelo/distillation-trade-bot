@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -276,3 +277,93 @@ def test_load_symbol_cuts_everything_at_holdout(tmp_path: Path) -> None:
     assert _dt(b1m, "open_time", "max") + timedelta(minutes=1) <= h
     assert _dt(fund, "funding_time", "max") < h
     assert _dt(ft, "decision_time", "max") < h
+
+
+def _falling_market(hours: int) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Testere dişi piyasa: her saat 100'den başlayıp dakikada %0,03 düşer; her saat güçlü long
+    sinyali → her işlem stop'la kaybeder (fiyat seviyesi sabit kalır, tick etkisi yok)."""
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    n = hours * 60
+    px = [Decimal(100) * Decimal("0.9997") ** (i % 60) for i in range(n)]
+    q = [p.quantize(Decimal("0.01")) for p in px]
+    dec = pl.Decimal(38, 10)
+    bars = pl.DataFrame(
+        {
+            "open_time": [t0 + timedelta(minutes=i) for i in range(n)],
+            "open": pl.Series(q, dtype=dec),
+            "high": pl.Series(q, dtype=dec),
+            "low": pl.Series([p - Decimal("0.02") for p in q], dtype=dec),
+            "close": pl.Series([p - Decimal("0.01") for p in q], dtype=dec),
+        }
+    ).with_columns(pl.col("open_time").dt.cast_time_unit("ms"))
+    rows = []
+    for h in range(1, hours - 2):
+        t = t0 + timedelta(hours=h)
+        ref = bars.filter(pl.col("open_time") == t - timedelta(minutes=1))["close"][0]
+        rows.append(
+            {
+                "symbol": "BTCUSDT",
+                "decision_time": t,
+                "score_long": 0.95,
+                "score_short": 0.05,
+                "sigma": 0.002,
+                "stop_frac": 0.004,
+                "tp_frac": 0.006,
+                "reference_price": ref,
+            }
+        )
+    sig = pl.DataFrame(rows).with_columns(
+        pl.col("decision_time").dt.cast_time_unit("ms"),
+        pl.col("reference_price").cast(dec),
+    )
+    return bars, sig
+
+
+def test_single_account_respects_drawdown_stop_but_chain_does_not() -> None:
+    from dtb.validation.folds import Fold  # noqa: PLC0415
+    from dtb.validation.research import ArmSignal, backtest_account  # noqa: PLC0415
+    from dtb.validation.run_research import chain  # noqa: PLC0415
+
+    hours = 24 * 42
+    bars, sig = _falling_market(hours)
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    mid = t0 + timedelta(hours=hours // 2)
+    folds = [
+        Fold(0, t0, t0, mid),
+        Fold(1, t0, mid, t0 + timedelta(hours=hours)),
+    ]
+    blocks = [
+        (
+            f,
+            ArmSignal(
+                sig.filter(
+                    (pl.col("decision_time") >= f.test_start)
+                    & (pl.col("decision_time") < f.test_end)
+                )
+            ),
+        )
+        for f in folds
+    ]
+    fund = pl.DataFrame(
+        {"funding_time": [t0], "funding_rate": pl.Series([Decimal(0)], dtype=pl.Decimal(38, 10))}
+    ).with_columns(pl.col("funding_time").dt.cast_time_unit("ms"))
+    inputs = {"BTCUSDT": SymbolInputs("BTCUSDT", pl.DataFrame(), bars, fund, SPEC)}
+    kw: dict[str, Any] = {
+        "stress": Decimal(1),
+        "initial_equity": Decimal(10_000),
+        "ds": DS,
+        "limits": LIMITS,
+        "cost_settings": SETTINGS,
+        "max_hold": timedelta(hours=1),
+    }
+    acc = backtest_account(blocks, inputs, "B", **kw)
+    indep = [backtest_arm(a, inputs, f, "B", **kw) for f, a in blocks]
+    chained = chain(indep, 10_000.0)
+    assert chained is not None
+    # Bağımsız bloklar zirveyi sıfırladığı için zincir %10'u aşar; tek hesap aşamaz
+    # (tek işlemin taşması kadar pay: işlem riski %0,25 + maliyet).
+    assert chained["max_drawdown"] > 0.10
+    assert acc["metrics"]["max_drawdown"] < 0.10 + 0.005
+    assert any(k.startswith("risk_rejected") and "drawdown_stop" in k for k in acc["skipped"])
+    # Takvim günleri tekil ve artan.
+    assert acc["dates"] == sorted(set(acc["dates"]))

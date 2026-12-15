@@ -64,6 +64,28 @@ class SymbolData:
     payoff_long: Payoff | None = None
     payoff_short: Payoff | None = None
     n_calibration: int = 0
+    # Tek hesap (bloklar boyunca) koşusu için blok parametreleri; karar anında başlangıcı <= t
+    # olan son blok kullanılır. Boşsa yukarıdaki sabitler ve run_backtest argümanları.
+    blocks: tuple[BlockParams, ...] = ()
+
+    def block_at(self, t: datetime) -> BlockParams | None:
+        chosen = None
+        for b in self.blocks:
+            if b.start <= t:
+                chosen = b
+        return chosen
+
+
+@dataclass(frozen=True)
+class BlockParams:
+    """Bir test bloğunun kendi modelinden gelen karar girdileri (tek hesap koşusu)."""
+
+    start: datetime
+    payoff_long: Payoff | None
+    payoff_short: Payoff | None
+    n_calibration: int
+    execution: ExecutionSettings | None = None  # None → run_backtest argümanı
+    max_hold: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -228,6 +250,16 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
 
     while events:
         t, _, _, kind, payload = heapq.heappop(events)
+        # Gün/hafta sınırı her olay türünde işlenir (yalnız kararda değil): günlük özsermaye
+        # doğru takvim gününe yazılır, işlemsiz günler de kaydedilir.
+        if t.date() != day_key or _week_start(t) != week_key:
+            now_eq = bk.equity_at(t)
+            peak = max(peak, now_eq)
+            if t.date() != day_key:
+                daily[day_key] = now_eq
+                day_key, day_start_eq = t.date(), now_eq
+            if _week_start(t) != week_key:
+                week_key, week_start_eq = _week_start(t), now_eq
         if kind == "exit":
             sym = payload
             pos = bk.open.pop(sym)
@@ -269,15 +301,13 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
         sym, row = payload
         eq = bk.equity_at(t)
         peak = max(peak, eq)
-        if t.date() != day_key:
-            daily[day_key] = eq
-            day_key, day_start_eq = t.date(), eq
-        if _week_start(t) != week_key:
-            week_key, week_start_eq = _week_start(t), eq
         if bk.busy(sym):
             _bump(skipped, "position_open")
             continue
         d = by_sym[sym]
+        blk = d.block_at(t)
+        exe = blk.execution if blk and blk.execution else execution
+        hold = blk.max_hold if blk and blk.max_hold else max_hold
         account = AccountState(
             equity=eq,
             peak_equity=peak,
@@ -291,9 +321,9 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             score_short=row["score_short"],
             p_meta_long=row.get("p_meta_long"),
             p_meta_short=row.get("p_meta_short"),
-            n_calibration=d.n_calibration,
-            payoff_long=d.payoff_long,
-            payoff_short=d.payoff_short,
+            n_calibration=blk.n_calibration if blk else d.n_calibration,
+            payoff_long=blk.payoff_long if blk else d.payoff_long,
+            payoff_short=blk.payoff_short if blk else d.payoff_short,
             sigma_1h=row["sigma_1h"],
             stop_frac=row["stop_frac"],
             reference_price=row["reference_price"],
@@ -308,14 +338,14 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
         long = intent.direction is Direction.LONG
         # Emir yolu 1m mumlardan önceden hesaplanır, ama sonucu yalnız kendi zamanında işlenir
         # (dolum anı ya da ret anı); bu arada başka kararlar yalnız bekleyen emri görür.
-        if execution.limit_entry:
-            window = timedelta(minutes=execution.limit_window_minutes)
+        if exe.limit_entry:
+            window = timedelta(minutes=exe.limit_window_minutes)
             entry = simulate_limit_entry(
                 d.bars_1m,
                 t,
                 intent.direction,
                 intent.qty,
-                limit_price=execution.limit_price(row["reference_price"], buy=long),
+                limit_price=exe.limit_price(row["reference_price"], buy=long),
                 window=window,
                 spec=d.spec,
                 cost=cost,
@@ -339,11 +369,11 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             intent.direction,
             stop_price=stop,
             take_profit=tp,
-            deadline=entry.time + max_hold,
+            deadline=entry.time + hold,
             spec=d.spec,
             cost=cost,
-            maker_take_profit=execution.maker_take_profit,
-            entry_intrabar=execution.limit_entry,
+            maker_take_profit=exe.maker_take_profit,
+            entry_intrabar=exe.limit_entry,
         )
         heapq.heappush(events, (entry.time, 1, next(seq), "entry", (sym, entry, ex)))
     daily[day_key] = bk.equity_at(t)
