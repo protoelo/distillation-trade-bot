@@ -41,7 +41,14 @@ from dtb.models.meta.decision import Payoff, PayoffError, estimate_payoff, selec
 from dtb.models.settings import ModelSettings
 from dtb.models.student_lgbm.model import StudentLGBM
 from dtb.models.teacher.hmm import TeacherHMM
-from dtb.validation.folds import Fold, ValidationSettings, inner_splits, outer_folds, split
+from dtb.validation.folds import (
+    Fold,
+    ValidationSettings,
+    inner_splits,
+    outer_folds,
+    split,
+    usable_before,
+)
 from dtb.validation.metrics import summarize
 
 log = structlog.get_logger(__name__)
@@ -122,6 +129,7 @@ class ResearchContext:
     ms: ModelSettings
     seed: int
     symbols: list[str]
+    label_span: timedelta  # azami etiket süresi (karar → etiket bitişi üst sınırı)
 
 
 def _obs(df: pl.DataFrame, ctx: ResearchContext) -> pl.DataFrame:
@@ -261,32 +269,34 @@ class _Meta:
     report: dict[str, float]
 
 
-def _fit_meta(
+def _xy(rows: pl.DataFrame, reg: list[str]) -> tuple[F64, npt.NDArray[np.int_], F64]:
+    """Seçilmiş satırlardan meta girdisi, etiket ve net getiri (önce long, sonra short)."""
+    parts = [rows.filter(pl.col("chosen") == d) for d in ("long", "short")]
+    x = np.vstack([_meta_frame(p, reg, d) for p, d in zip(parts, ("long", "short"), strict=True)])
+    y = np.concatenate([p["y"].to_numpy() for p in parts]).astype(int)
+    net = np.concatenate([p["net"].to_numpy() for p in parts]).astype(np.float64)
+    return x, y, net
+
+
+def _fit_meta(  # noqa: PLR0917 — fit/kalibrasyon/skor parçaları sırayla verilir
     fit_rows: pl.DataFrame,
     cal_rows: pl.DataFrame,
+    score_rows: pl.DataFrame,
     reg: list[str],
     ds: DecisionSettings,
     ctx: ResearchContext,
 ) -> _Meta | str:
-    f, c = _chosen(fit_rows, ds), _chosen(cal_rows, ds)
+    """Meta-model `fit_rows`'a fit edilir, kalibratör ve payoff `cal_rows` (+fit) ile kurulur;
+    aday seçim skoru yalnız sonraki `score_rows` parçasında ölçülür (üç ayrı, purge'lı parça)."""
+    f, c, sc = _chosen(fit_rows, ds), _chosen(cal_rows, ds), _chosen(score_rows, ds)
     if f.height < 50 or c.height < 50:
         return "meta için yetersiz seçilmiş örnek"
-    xf = np.vstack(
-        [_meta_frame(f.filter(pl.col("chosen") == d), reg, d) for d in ("long", "short")]
-    )
-    yf = np.concatenate(
-        [f.filter(pl.col("chosen") == d)["y"].to_numpy() for d in ("long", "short")]
-    ).astype(int)
+    xf, yf, _ = _xy(f, reg)
     if len(np.unique(yf)) < 2:
         return "meta etiketi tek sınıf"
     names = [*reg, "score_long", "score_short", "diff", "sigma", "dir"]
     model = DirectionModel.fit(xf, yf, names, ctx.ms.direction, ctx.seed + 7)
-    xc = np.vstack(
-        [_meta_frame(c.filter(pl.col("chosen") == d), reg, d) for d in ("long", "short")]
-    )
-    yc = np.concatenate(
-        [c.filter(pl.col("chosen") == d)["y"].to_numpy() for d in ("long", "short")]
-    ).astype(int)
+    xc, yc, _ = _xy(c, reg)
     if len(np.unique(yc)) < 2:
         return "kalibrasyon etiketi tek sınıf"
     raw = model.score(xc)
@@ -311,22 +321,31 @@ def _fit_meta(
         "brier_cal": brier(pc, yc),
         "logloss_cal": log_loss(pc, yc),
         "base_rate": float(yc.mean()),
-        **_inner_score(c, pc, (pl_, ps_), ds),
+        **_inner_score(sc, model, cal, (pl_, ps_), reg, ds),
     }
     return _Meta(model, cal, pl_, ps_, int(yc.size), rep)
 
 
-def _inner_score(
-    c: pl.DataFrame, p: F64, payoffs: tuple[Payoff, Payoff], ds: DecisionSettings
+def _inner_score(  # noqa: PLR0917 — iç yardımcı, tek çağıran _fit_meta
+    sc: pl.DataFrame,
+    model: DirectionModel,
+    cal: Calibrator,
+    payoffs: tuple[Payoff, Payoff],
+    reg: list[str],
+    ds: DecisionSettings,
 ) -> dict[str, float]:
-    """Ayar seçimi için iç skor: kalibrasyon parçasında (eğitim içi, testten önce) ihtiyatlı
-    EV filtresinden geçen adayların gerçekleşen net getirisi. p, xc ile aynı sırada (önce long)."""
-    nets = np.concatenate(
-        [c.filter(pl.col("chosen") == d)["net"].to_numpy() for d in ("long", "short")]
-    ).astype(np.float64)
-    is_long = np.concatenate(
-        [np.full(int((c["chosen"] == d).sum()), d == "long") for d in ("long", "short")]
-    )
+    """Ayar seçimi için iç skor: kalibrasyondan SONRAKİ ayrı parçada (eğitim içi, testten önce)
+    ihtiyatlı EV filtresinden geçen adayların gerçekleşen net getirisi.
+
+    Tasarım sınırlaması (belgelenmiş): skor etiket tabanlıdır; F/G'nin Kelly boyutlandırması,
+    dolmayan emirler ve açık pozisyon kısıtı yansımaz. Bu yüzden E ve F aynı skoru alır.
+    """
+    if sc.height == 0:
+        return {"inner_n": 0.0, "inner_mean_net": 0.0, "inner_sum_net": 0.0}
+    xs, _, nets = _xy(sc, reg)
+    p = cal.predict(np.clip(model.score(xs), 0, 1))
+    n_long = int((sc["chosen"] == "long").sum())
+    is_long = np.arange(nets.size) < n_long
     g = np.where(is_long, payoffs[0].gain_low, payoffs[1].gain_low)
     loss = np.where(is_long, payoffs[0].loss_high, payoffs[1].loss_high)
     take = p * g - (1 - p) * loss > ds.ev.error_margin
@@ -400,6 +419,20 @@ def _momentum(test_x: pl.DataFrame) -> ArmSignal:
     return ArmSignal(sig)
 
 
+def _tmin(df: pl.DataFrame) -> datetime:
+    v = df["decision_time"].min()
+    if not isinstance(v, datetime):
+        raise TypeError("decision_time datetime olmalı")
+    return v
+
+
+def _tmax(df: pl.DataFrame) -> datetime:
+    v = df["decision_time"].max()
+    if not isinstance(v, datetime):
+        raise TypeError("decision_time datetime olmalı")
+    return v
+
+
 def _meta_arm(
     sig: pl.DataFrame,
     oof: list[pl.DataFrame],
@@ -407,17 +440,27 @@ def _meta_arm(
     cols: list[str],
     reg: list[str],
     ds: DecisionSettings,
+    vs: ValidationSettings,
     ctx: ResearchContext,
 ) -> tuple[ArmSignal | None, dict[str, Any]]:
-    # Yön OOF: va_<j'ye fit → va_j (j>=2); meta va₂..vaₙ₋₁'de fit, vaₙ'de kalibre.
+    # Yön OOF: va_<j'ye (purge'lı) fit → va_j (j>=2). Son OOF parçası zamanca ikiye bölünür:
+    # ilk yarı kalibrasyon + payoff, ikinci yarı aday seçim skoru. Meta önceki parçalara fit edilir.
+    span = ctx.label_span
     dir_oof = []
     for j in range(1, len(oof)):
-        m = _fit_dir(pl.concat(oof[:j]), cols, ctx)
+        start = _tmin(oof[j])
+        m = _fit_dir(usable_before(pl.concat(oof[:j]), start, vs, label_span=span), cols, ctx)
         if m is not None:
             dir_oof.append(_score(m, oof[j], cols))
     if len(dir_oof) < 2:
         return None, {"error": "yön OOF yetersiz"}
-    meta = _fit_meta(pl.concat(dir_oof[:-1]), dir_oof[-1], reg, ds, ctx)
+    last = dir_oof[-1]
+    mid = _tmin(last) + (_tmax(last) - _tmin(last)) / 2
+    cal_part = last.filter(pl.col("decision_time") < mid)
+    score_part = last.filter(pl.col("decision_time") >= mid)
+    fit_part = usable_before(pl.concat(dir_oof[:-1]), _tmin(last), vs, label_span=span)
+    cal_part = usable_before(cal_part, mid, vs, label_span=span)
+    meta = _fit_meta(fit_part, cal_part, score_part, reg, ds, ctx)
     if isinstance(meta, str):
         return None, {"error": meta}
     out = _with_meta(sig, meta, reg).select(*SIGNAL_OUT, "p_meta_long", "p_meta_short")
@@ -437,11 +480,17 @@ def fold_signals(
     ctx: ResearchContext,
 ) -> tuple[dict[str, ArmSignal], dict[str, Any]]:
     """Bir outer fold için her kolun test sinyalleri ve tanılama raporu."""
-    train, test = split(events, fold, vs)
+    train, test = split(events, fold, vs, label_span=ctx.label_span)
     report: dict[str, Any] = {"fold": fold.index, "train_rows": train.height}
     report["test_rows"] = test.height
     history = events.filter(pl.col("decision_time") < fold.test_end)
-    oof, test_x = _regime_frames(train, test, history, inner_splits(train, vs.inner_folds, vs), ctx)
+    oof, test_x = _regime_frames(
+        train,
+        test,
+        history,
+        inner_splits(train, vs.inner_folds, vs, label_span=ctx.label_span),
+        ctx,
+    )
     rows_all = pl.concat(oof)
     k = ctx.ms.teacher.n_states
     out: dict[str, ArmSignal] = {}
@@ -460,7 +509,7 @@ def fold_signals(
             out[arm] = ArmSignal(sig.select(SIGNAL_OUT))
             continue
         reg = _regime_cols(k, "stu" if spec.regime == "student" else "hmm")
-        res, report[arm] = _meta_arm(sig, oof, cols=cols, reg=reg, ds=ds, ctx=ctx)
+        res, report[arm] = _meta_arm(sig, oof, cols=cols, reg=reg, ds=ds, vs=vs, ctx=ctx)
         if res is not None:
             out[arm] = res
     return out, report

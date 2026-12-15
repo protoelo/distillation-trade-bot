@@ -56,17 +56,31 @@ def _utc(d: Any) -> datetime:
 
 
 def load_symbol(root: Path, sym: str, holdout: datetime) -> tuple[pl.DataFrame, ...]:
-    """1h, 1m, funding ve özellikler. Karar anları holdout'tan önceyle sınırlanır."""
+    """1h, 1m, funding ve özellikler; HEPSİ holdout_start'ta kesilir (holdout verisi okunmaz).
+
+    1h ve özellikler available_at/decision_time < holdout; 1m mumlar close_time < holdout
+    (open_time <= holdout − 1 dk); funding funding_time < holdout.
+    """
     clean = root / "data" / "clean"
     b1h = pl.read_parquet(clean / "klines" / f"{sym}_1h.parquet").filter(
         pl.col("available_at") < holdout
     )
-    b1m = pl.read_parquet(clean / "klines" / f"{sym}_1m.parquet")
-    fund = pl.read_parquet(clean / "fundingRate" / f"{sym}_events.parquet")
+    b1m = pl.read_parquet(clean / "klines" / f"{sym}_1m.parquet").filter(
+        pl.col("open_time") + timedelta(minutes=1) <= holdout
+    )
+    fund = pl.read_parquet(clean / "fundingRate" / f"{sym}_events.parquet").filter(
+        pl.col("funding_time") < holdout
+    )
     feats = pl.read_parquet(root / "data" / "features" / f"{sym}_1h_v1.parquet").filter(
         pl.col("decision_time") < holdout
     )
     return b1h, b1m, fund, feats
+
+
+def label_span(max_hold_hours: int) -> timedelta:
+    """Karar → etiket bitişi üst sınırı: gecikme + giriş penceresi (≤ 60 dk) + tutma + 1 mum.
+    Sonuçtan bağımsız purge ve holdout kuralı bu süreyle çalışır."""
+    return timedelta(hours=max_hold_hours + 1)
 
 
 LABEL_COLUMNS = ("net_long", "net_short", "meta_long", "meta_short")
@@ -180,14 +194,19 @@ def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:
             specs[sym],
         )
         log.info("labels", symbol=sym, events=w.height, sec=round(time.monotonic() - t0, 1))
-    events = research_events(pl.concat(wide).sort("symbol", "decision_time"), vs)
+    span = label_span(ls.max_hold_hours)
+    all_ev = pl.concat(wide).sort("symbol", "decision_time")
+    longest = (all_ev["label_end_time"] - all_ev["decision_time"]).max()
+    if not isinstance(longest, timedelta) or longest >= span:
+        raise ValueError(f"etiket süresi azami ufku aşıyor: {longest!r} >= {span}")
+    events = research_events(all_ev, vs, label_span=span)
     if a.shuffle_labels is not None:
         events = shuffle_labels(events, a.shuffle_labels)
 
     per: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     reports = []
     for seed in seeds:
-        ctx = ResearchContext(feats=feats, ms=ms, seed=seed, symbols=symbols)
+        ctx = ResearchContext(feats=feats, ms=ms, seed=seed, symbols=symbols, label_span=span)
         for fold in folds:
             sigs, rep = fold_signals(events, fold, vs, ds, ctx)
             reports.append({"seed": seed, **rep})

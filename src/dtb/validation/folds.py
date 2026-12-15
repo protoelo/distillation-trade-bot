@@ -3,8 +3,13 @@
 - Zaman sınırları iki sembol için ortaktır.
 - Holdout (holdout_start ve sonrası) hiçbir fold'a girmez; bir olayın etiket ufku holdout'a
   taşıyorsa o olay da araştırma verisinden çıkarılır.
-- Purge: eğitim olayı, etiket bitişi (label_end_time) veya öğretmen ufku (decision_time + h)
-  test başlangıcına ulaşıyorsa eğitimden çıkarılır.
+- Purge (sonuçtan bağımsız): bir olay, sınırdan önce kullanılabilmesi için
+  decision_time + max(azami etiket süresi, öğretmen ufku h) < sınır koşulunu sağlamalıdır.
+  Azami etiket süresi (label_span) çağıran tarafından verilir ve gerçek etiket bitişlerinin üst
+  sınırıdır; gerçek label_end_time ayrıca güvenlik kontrolü olarak da sınırdan önce olmalıdır.
+  Gerçek etiket bitişine göre purge, sınırdan önce erken kapanan işlemleri tutup zaman aşımına
+  gidenleri attığı için seçim yanlılığı yaratır; bu yüzden karar yalnız karar zamanına bağlıdır.
+  Aynı kural dış bölme, iç bölme, iç OOF birleştirme, meta/kalibrasyon ve holdout için ortaktır.
 - Embargo: eğitim testten SONRA da yer alıyorsa (CSCV/PBO kombinasyonları), test bitişinden
   sonraki `embargo_hours` içinde başlayan olaylar eğitimden çıkarılır. Saf ileri yürüyüşte
   eğitim her zaman testten önce olduğu için purge yeterlidir.
@@ -61,14 +66,24 @@ class Fold:
     test_end: datetime  # hariç
 
 
-def research_events(events: pl.DataFrame, s: ValidationSettings) -> pl.DataFrame:
-    """Holdout'a dokunmayan olaylar: karar ve etiket bitişi holdout_start'tan önce."""
-    h = _utc(s.holdout_start)
-    return events.filter(
-        (pl.col("decision_time") >= _utc(s.research_start))
-        & (pl.col("decision_time") < h)
-        & (pl.col("label_end_time") < h)
+def usable_before(
+    rows: pl.DataFrame, boundary: datetime, s: ValidationSettings, *, label_span: timedelta
+) -> pl.DataFrame:
+    """Sınırdan önce sonucu kesinleşmiş sayılabilecek satırlar (sonuçtan bağımsız kural)."""
+    reach = max(label_span, timedelta(hours=s.teacher_horizon_hours))
+    return rows.filter(
+        (pl.col("decision_time") + reach < boundary) & (pl.col("label_end_time") < boundary)
     )
+
+
+def research_events(
+    events: pl.DataFrame, s: ValidationSettings, *, label_span: timedelta
+) -> pl.DataFrame:
+    """Holdout'a dokunmayan olaylar: azami etiket ufku holdout_start'tan önce biter."""
+    h = _utc(s.holdout_start)
+    ev = events.filter(pl.col("decision_time") >= _utc(s.research_start))
+    reach = label_span  # holdout için öğretmen ufku değil, etiket ufku bağlayıcıdır
+    return ev.filter((pl.col("decision_time") + reach < h) & (pl.col("label_end_time") < h))
 
 
 def outer_folds(s: ValidationSettings) -> list[Fold]:
@@ -91,15 +106,15 @@ def outer_folds(s: ValidationSettings) -> list[Fold]:
 
 
 def split(
-    events: pl.DataFrame, fold: Fold, s: ValidationSettings
+    events: pl.DataFrame, fold: Fold, s: ValidationSettings, *, label_span: timedelta
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """(eğitim, test). Eğitim yalnız test başlangıcından önce biten ve purge'dan geçen olaylar."""
-    ev = research_events(events, s)
-    h = timedelta(hours=s.teacher_horizon_hours)
-    train = ev.filter(
-        (pl.col("decision_time") >= fold.train_start)
-        & (pl.col("label_end_time") < fold.test_start)
-        & (pl.col("decision_time") + h < fold.test_start)
+    """(eğitim, test). Eğitim yalnız test başlangıcından önce kesinleşen (purge'lı) olaylar."""
+    ev = research_events(events, s, label_span=label_span)
+    train = usable_before(
+        ev.filter(pl.col("decision_time") >= fold.train_start),
+        fold.test_start,
+        s,
+        label_span=label_span,
     )
     test = ev.filter(
         (pl.col("decision_time") >= fold.test_start) & (pl.col("decision_time") < fold.test_end)
@@ -108,7 +123,7 @@ def split(
 
 
 def inner_splits(
-    train: pl.DataFrame, n: int, s: ValidationSettings
+    train: pl.DataFrame, n: int, s: ValidationSettings, *, label_span: timedelta
 ) -> list[tuple[pl.DataFrame, pl.DataFrame]]:
     """Eğitim içi walk-forward: zaman ekseninde n+1 eşit parça; k. doğrulama parçasında eğitim
     önceki tüm parçalardır (purge'lı). OOF tahminleri ve eşik seçimi için."""
@@ -119,12 +134,11 @@ def inner_splits(
     if not isinstance(t0, datetime) or not isinstance(t1, datetime):
         raise TypeError("decision_time datetime olmalı")
     step = (t1 - t0) / (n + 1)
-    h = timedelta(hours=s.teacher_horizon_hours)
     out = []
     for k in range(1, n + 1):
         v0 = t0 + step * k
         v1 = t0 + step * (k + 1) if k < n else t1 + timedelta(microseconds=1)
-        tr = train.filter((pl.col("label_end_time") < v0) & (pl.col("decision_time") + h < v0))
+        tr = usable_before(train, v0, s, label_span=label_span)
         va = train.filter((pl.col("decision_time") >= v0) & (pl.col("decision_time") < v1))
         out.append((tr, va))
     return out

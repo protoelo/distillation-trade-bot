@@ -99,7 +99,9 @@ def synthetic_events(seed: int = 0) -> pl.DataFrame:
 
 
 def ctx() -> ResearchContext:
-    return ResearchContext(feats=FEATS, ms=small_models(), seed=11, symbols=SYMS)
+    return ResearchContext(
+        feats=FEATS, ms=small_models(), seed=11, symbols=SYMS, label_span=timedelta(hours=25)
+    )
 
 
 @pytest.fixture(scope="module")
@@ -222,3 +224,55 @@ def test_shuffle_labels_keeps_marginals_and_features() -> None:
     # Uzun/kısa çifti birlikte taşınır.
     pairs = set(sh.select("net_long", "meta_long").iter_rows())
     assert pairs <= set(ev.select("net_long", "meta_long").iter_rows())
+
+
+def test_meta_fit_cal_score_parts_are_disjoint_and_purged() -> None:
+    from unittest.mock import patch  # noqa: PLC0415
+
+    from dtb.validation import research as r  # noqa: PLC0415
+
+    seen: list[tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]] = []
+    original = r._fit_meta
+
+    def spy(fit, cal, score, *args):  # type: ignore[no-untyped-def]
+        seen.append((fit, cal, score))
+        return original(fit, cal, score, *args)
+
+    with patch.object(r, "_fit_meta", spy):
+        fold_signals(synthetic_events(), outer_folds(VS)[0], VS, DS, ctx())
+    assert seen
+    for fit, cal, score in seen:
+        s0, c0 = _dt(score, "decision_time", "min"), _dt(cal, "decision_time", "min")
+        assert _dt(fit, "label_end_time", "max") < c0
+        assert _dt(cal, "label_end_time", "max") < s0
+        assert _dt(cal, "decision_time", "max") < s0
+
+
+def _dt(df: pl.DataFrame, col: str, how: str) -> datetime:
+    v = df[col].min() if how == "min" else df[col].max()
+    assert isinstance(v, datetime)
+    return v
+
+
+def test_load_symbol_cuts_everything_at_holdout(tmp_path: Path) -> None:
+    from dtb.validation.run_research import load_symbol  # noqa: PLC0415
+
+    h = datetime(2024, 1, 1, 2, tzinfo=UTC)
+    t = [datetime(2024, 1, 1, tzinfo=UTC) + timedelta(minutes=30 * i) for i in range(8)]
+    for sub in ("klines", "fundingRate"):
+        (tmp_path / "data" / "clean" / sub).mkdir(parents=True)
+    (tmp_path / "data" / "features").mkdir(parents=True)
+    k = pl.DataFrame({"open_time": t, "available_at": t})
+    k.write_parquet(tmp_path / "data" / "clean" / "klines" / "BTCUSDT_1h.parquet")
+    k.write_parquet(tmp_path / "data" / "clean" / "klines" / "BTCUSDT_1m.parquet")
+    pl.DataFrame({"funding_time": t}).write_parquet(
+        tmp_path / "data" / "clean" / "fundingRate" / "BTCUSDT_events.parquet"
+    )
+    pl.DataFrame({"decision_time": t}).write_parquet(
+        tmp_path / "data" / "features" / "BTCUSDT_1h_v1.parquet"
+    )
+    b1h, b1m, fund, ft = load_symbol(tmp_path, "BTCUSDT", h)
+    assert _dt(b1h, "available_at", "max") < h
+    assert _dt(b1m, "open_time", "max") + timedelta(minutes=1) <= h
+    assert _dt(fund, "funding_time", "max") < h
+    assert _dt(ft, "decision_time", "max") < h
