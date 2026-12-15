@@ -159,3 +159,14 @@ def test_take_profit_long_stop_short() -> None:
     assert short["gross_ret"] == D("-0.5")
     assert long["meta_label"] == 1 and short["meta_label"] == 0
     assert np.isclose(long["stop_frac"] / long["tp_frac"], 1 / 1.5)
+
+
+def test_incomplete_horizon_dropped_by_default() -> None:
+    h = hourly(["100", "101", "100", "101", "100"])
+    m = minutes([("100", "100", "100", "100")] * (4 * 60 + 30))  # veri 04:30'da bitiyor
+    f = parse_funding([], "BTCUSDT", scale=10)
+    kept = label_events(h, m, f, S, zero_cost(), keep_incomplete=True)
+    dropped = label_events(h, m, f, S, zero_cost())
+    assert "end_of_data" in kept["exit_reason"].to_list()
+    assert "end_of_data" not in dropped["exit_reason"].to_list()
+    assert dropped.height < kept.height

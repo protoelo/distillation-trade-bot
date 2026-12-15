@@ -138,8 +138,22 @@ def scan_barriers(
     return BarrierOutcome(last, "end_of_data", int(m.close[last]), ambiguous=False)
 
 
+@dataclass(frozen=True)
+class FundingArrays:
+    time_ms: I64
+    rates: list[Decimal]
+
+    @staticmethod
+    def from_frame(funding: pl.DataFrame) -> FundingArrays:
+        f = funding.sort("funding_time")
+        return FundingArrays(
+            f["funding_time"].dt.epoch("ms").to_numpy().astype(np.int64),
+            f["funding_rate"].to_list(),
+        )
+
+
 def _funding_return(
-    funding: pl.DataFrame,
+    funding: FundingArrays,
     m: MinuteArrays,
     *,
     entry_ms: int,
@@ -147,10 +161,7 @@ def _funding_return(
     direction: int,
     entry_price: Decimal,
 ) -> Decimal:
-    if funding.height == 0:
-        return Decimal(0)
-    f_ms = funding["funding_time"].dt.epoch("ms").to_numpy()
-    rates = funding["funding_rate"].to_list()
+    f_ms, rates = funding.time_ms, funding.rates
     lo = int(np.searchsorted(f_ms, entry_ms, side="right"))
     hi = int(np.searchsorted(f_ms, exit_ms, side="right"))
     total = Decimal(0)
@@ -169,11 +180,17 @@ def label_events(
     funding: pl.DataFrame,
     s: LabelSettings,
     cost: CostModel,
+    *,
+    keep_incomplete: bool = False,
 ) -> pl.DataFrame:
-    """Her karar anı × {long, short} için bir satır. σ henüz yoksa olay üretilmez."""
+    """Her karar anı × {long, short} için bir satır. σ henüz yoksa olay üretilmez.
+
+    Ufku veri sonunu aşan (end_of_data) olaylar sonucu kesinleşmediği için varsayılan olarak
+    çıkarılır (plan: eğitim sınırını aşan hedefler çıkarılır).
+    """
     m = MinuteArrays.from_frame(bars_1m, s.price_int_scale)
     vol = hourly_volatility(bars_1h, s).drop_nulls("sigma")
-    funding = funding.sort("funding_time")
+    fa = FundingArrays.from_frame(funding)
     hold_ms = s.max_hold_hours * 3_600_000
     root_h = math.sqrt(s.max_hold_hours)
     rows: list[dict[str, Any]] = []
@@ -203,13 +220,15 @@ def label_events(
                 else math.floor(entry_ref * (1 - tp_frac))
             )
             out = scan_barriers(m, entry_idx, long=long, stop=stop, tp=tp, deadline_ms=deadline_ms)
+            if out.reason == "end_of_data" and not keep_incomplete:
+                continue
             p_in = cost.execution_price(m.price(entry_ref), Side.BUY if long else Side.SELL)
             p_out = cost.execution_price(m.price(out.exit_ref), Side.SELL if long else Side.BUY)
             gross = sign * (p_out - p_in) / p_in
             fees = cost.fee_rate(is_maker=False) * (1 + p_out / p_in)
             exit_ms = int(m.open_ms[out.exit_index])
             fund = _funding_return(
-                funding, m, entry_ms=entry_ms, exit_ms=exit_ms, direction=sign, entry_price=p_in
+                fa, m, entry_ms=entry_ms, exit_ms=exit_ms, direction=sign, entry_price=p_in
             )
             net = gross - fees + fund
             rows.append(
@@ -267,6 +286,7 @@ def label_events(
 
 __all__ = [
     "BarrierOutcome",
+    "FundingArrays",
     "LabelSettings",
     "MinuteArrays",
     "hourly_volatility",
