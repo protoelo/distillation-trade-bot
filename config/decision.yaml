@@ -1,4 +1,5 @@
 # Karar katmanı (plan Bölüm 04–05). Eşikler yalnız iç doğrulamada seçilir; burada başlangıç.
+# Backtest, testnet, shadow ve canlı aynı decide() fonksiyonunu kullanır (CLAUDE.md kural 7).
 direction:
   min_score: 0.55             # aday yön skoru alt sınırı
   min_margin: 0.05            # |skor_long − skor_short| alt sınırı
@@ -9,3 +10,7 @@ ev:
   z: 1.645                    # ihtiyatlı alt sınırlar için tek yönlü %95
   min_samples: 200            # rejim başına; azsa havuzlanmış geçmiş kullanılır
   error_margin: 0.0           # net EV bu marjı aşmıyorsa işlem yok (getiri oranı)
+sizing:
+  mode: fixed                 # fixed (sabit risk) | kelly (ihtiyatlı Half-Kelly)
+  gap_buffer: 0.002           # d_stress'e eklenen gap/kayma tamponu (notional oranı)
+  vol_cap_daily_target: 0.02  # notional ≤ equity × hedef / (σ_1h × √24)
