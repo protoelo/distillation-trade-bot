@@ -1,0 +1,8 @@
+# Triple-barrier etiketleme (plan Bölüm 03). Değerler ARAŞTIRMA BAŞLANGICIDIR; yalnızca iç
+# doğrulamada değiştirilebilir, test dönemine bakılarak ayarlanmaz.
+vol_ewm_span_hours: 24        # t anında bilinen 1h log-getiri EWMA std
+vol_min_periods: 24
+stop_mult: 1.0                # stop mesafesi = stop_mult × σ_1h × sqrt(max_hold_hours)
+take_profit_mult: 1.5
+max_hold_hours: 24            # H
+price_int_scale: 100000000    # 1m fiyatları tam sayıya çevirme ölçeği (1e-8); tarama tam sayıyla

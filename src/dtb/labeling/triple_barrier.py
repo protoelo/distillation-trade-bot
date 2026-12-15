@@ -1,0 +1,276 @@
+"""Triple-barrier etiketleme: long ve short adayları ayrı, net maliyetli (plan Bölüm 03).
+
+Her karar anı t (kapanmış 1h mumun available_at'i) için:
+- σ_t: t'de bilinen 1h log-getirilerinin EWMA std'si (yalnız available_at <= t).
+- Giriş: t + gecikme sonrasında açılan ilk 1m mumun açılışı (fill_sim ile aynı kural).
+- Bariyer mesafesi (kesir): s = stop_mult × σ_t × √H, tp = take_profit_mult × σ_t × √H.
+  long: stop = giriş × (1 − s), TP = giriş × (1 + tp); short simetrik.
+- Çıkış: ilk tetiklenen; aynı 1m mumda ikisi → stop + ambiguous; gap'te açılıştan;
+  H saat dolunca deadline'dan sonraki ilk açılıştan (zaman aşımı gerçek getiriyle etiketlenir).
+- Net getiri (giriş notional'ına oran):
+    r_net = yön × (P_çıkış − P_giriş)/P_giriş − komisyon_giriş − komisyon_çıkış + funding
+  P_giriş, P_çıkış spread+kayma×stres uygulanmış fiyatlardır.
+  funding = −yön × Σ oran_k × (P_k / P_giriş), k: giriş < funding_time <= çıkış,
+  P_k: funding anındaki son kapanmış 1m kapanış fiyatı.
+- meta_label = 1 eğer r_net > 0; r_net == 0 ayrıca `is_zero` ile işaretlenir.
+
+Tarama hızı için 1m fiyatlar `price_int_scale` ile tam sayıya çevrilir; ölçekte kesirli değer
+kalırsa hata verilir (sessiz yuvarlama yok). Para hesabı Decimal ile yapılır.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated, Any
+
+import numpy as np
+import numpy.typing as npt
+import polars as pl
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+from dtb.contracts.enums import Direction, Side
+from dtb.costs.model import CostModel
+
+I64 = npt.NDArray[np.int64]
+
+
+class LabelSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    vol_ewm_span_hours: Annotated[int, Field(ge=2)]
+    vol_min_periods: Annotated[int, Field(ge=2)]
+    stop_mult: Annotated[float, Field(gt=0)]
+    take_profit_mult: Annotated[float, Field(gt=0)]
+    max_hold_hours: Annotated[int, Field(ge=1)]
+    price_int_scale: Annotated[int, Field(ge=1)]
+
+
+def load_label_settings(path: Path) -> LabelSettings:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: kök YAML nesnesi bir sözlük olmalı")
+    return LabelSettings.model_validate(raw)
+
+
+def hourly_volatility(bars_1h: pl.DataFrame, s: LabelSettings) -> pl.DataFrame:
+    """(available_at, sigma): her kapanmış 1h mumda o ana kadarki EWMA std (yalnız geçmiş)."""
+    return (
+        bars_1h.sort("open_time")
+        .select(
+            "available_at",
+            pl.col("close").cast(pl.Float64).log().diff().alias("r"),
+        )
+        .with_columns(
+            pl.col("r")
+            .ewm_std(span=s.vol_ewm_span_hours, min_samples=s.vol_min_periods, adjust=False)
+            .alias("sigma")
+        )
+        .select("available_at", "sigma")
+    )
+
+
+def _to_int_prices(col: pl.Series, scale: int) -> I64:
+    scaled = col * scale
+    ints = scaled.cast(pl.Int64)
+    if (ints.cast(scaled.dtype) != scaled).any():
+        raise ValueError(f"{col.name}: fiyat ölçek {scale} ile tam sayıya çevrilemiyor")
+    return ints.to_numpy().astype(np.int64)
+
+
+@dataclass(frozen=True)
+class MinuteArrays:
+    open_ms: I64
+    open: I64
+    high: I64
+    low: I64
+    close: I64
+    scale: int
+
+    @staticmethod
+    def from_frame(bars_1m: pl.DataFrame, scale: int) -> MinuteArrays:
+        b = bars_1m.sort("open_time")
+        return MinuteArrays(
+            open_ms=b["open_time"].dt.epoch("ms").to_numpy().astype(np.int64),
+            open=_to_int_prices(b["open"], scale),
+            high=_to_int_prices(b["high"], scale),
+            low=_to_int_prices(b["low"], scale),
+            close=_to_int_prices(b["close"], scale),
+            scale=scale,
+        )
+
+    def price(self, v: int) -> Decimal:
+        return Decimal(int(v)) / Decimal(self.scale)
+
+
+@dataclass(frozen=True)
+class BarrierOutcome:
+    exit_index: int
+    reason: str  # stop | take_profit | timeout | end_of_data
+    exit_ref: int  # ölçekli tam sayı fiyat
+    ambiguous: bool
+
+
+def scan_barriers(
+    m: MinuteArrays, entry_idx: int, *, long: bool, stop: int, tp: int, deadline_ms: int
+) -> BarrierOutcome:
+    """entry_idx'ten itibaren ilk bariyer. Stop ve TP tam sayı ölçekli fiyatlardır."""
+    end = int(np.searchsorted(m.open_ms, deadline_ms, side="left"))
+    lo, hi = m.low[entry_idx:end], m.high[entry_idx:end]
+    stop_hits = lo <= stop if long else hi >= stop
+    tp_hits = hi >= tp if long else lo <= tp
+    i_stop = int(np.argmax(stop_hits)) if stop_hits.any() else -1
+    i_tp = int(np.argmax(tp_hits)) if tp_hits.any() else -1
+    if i_stop >= 0 and (i_tp < 0 or i_stop <= i_tp):
+        k = entry_idx + i_stop
+        o = int(m.open[k])
+        gapped = o <= stop if long else o >= stop
+        return BarrierOutcome(k, "stop", o if gapped else stop, ambiguous=i_stop == i_tp)
+    if i_tp >= 0:
+        k = entry_idx + i_tp
+        return BarrierOutcome(k, "take_profit", tp, ambiguous=False)
+    if end < len(m.open_ms):
+        return BarrierOutcome(end, "timeout", int(m.open[end]), ambiguous=False)
+    last = len(m.open_ms) - 1
+    return BarrierOutcome(last, "end_of_data", int(m.close[last]), ambiguous=False)
+
+
+def _funding_return(
+    funding: pl.DataFrame,
+    m: MinuteArrays,
+    *,
+    entry_ms: int,
+    exit_ms: int,
+    direction: int,
+    entry_price: Decimal,
+) -> Decimal:
+    if funding.height == 0:
+        return Decimal(0)
+    f_ms = funding["funding_time"].dt.epoch("ms").to_numpy()
+    rates = funding["funding_rate"].to_list()
+    lo = int(np.searchsorted(f_ms, entry_ms, side="right"))
+    hi = int(np.searchsorted(f_ms, exit_ms, side="right"))
+    total = Decimal(0)
+    for k in range(lo, hi):
+        # Funding anındaki son KAPANMIŞ 1m mum: close_time < funding_time → open_time <= f − 60s
+        j = int(np.searchsorted(m.open_ms, int(f_ms[k]) - 60_000, side="right")) - 1
+        if j < 0:
+            raise ValueError("funding anı için 1m fiyat yok")
+        total += Decimal(rates[k]) * m.price(int(m.close[j])) / entry_price
+    return -direction * total
+
+
+def label_events(
+    bars_1h: pl.DataFrame,
+    bars_1m: pl.DataFrame,
+    funding: pl.DataFrame,
+    s: LabelSettings,
+    cost: CostModel,
+) -> pl.DataFrame:
+    """Her karar anı × {long, short} için bir satır. σ henüz yoksa olay üretilmez."""
+    m = MinuteArrays.from_frame(bars_1m, s.price_int_scale)
+    vol = hourly_volatility(bars_1h, s).drop_nulls("sigma")
+    funding = funding.sort("funding_time")
+    hold_ms = s.max_hold_hours * 3_600_000
+    root_h = math.sqrt(s.max_hold_hours)
+    rows: list[dict[str, Any]] = []
+    sym = bars_1h["symbol"][0] if bars_1h.height else None
+    for t, sigma in vol.iter_rows():
+        t_ms = int(t.timestamp() * 1000)
+        entry_idx = int(np.searchsorted(m.open_ms, t_ms + cost.latency_ms, side="left"))
+        if entry_idx >= len(m.open_ms) or sigma <= 0:
+            continue
+        entry_ms = int(m.open_ms[entry_idx])
+        entry_ref = int(m.open[entry_idx])
+        deadline_ms = entry_ms + hold_ms
+        stop_frac = s.stop_mult * sigma * root_h
+        tp_frac = s.take_profit_mult * sigma * root_h
+        for direction in (Direction.LONG, Direction.SHORT):
+            long = direction is Direction.LONG
+            sign = 1 if long else -1
+            # Bariyerler ölçekli tam sayıya aleyhe yuvarlanır (stop daha erken tetiklenir).
+            stop = (
+                math.ceil(entry_ref * (1 - stop_frac))
+                if long
+                else math.floor(entry_ref * (1 + stop_frac))
+            )
+            tp = (
+                math.ceil(entry_ref * (1 + tp_frac))
+                if long
+                else math.floor(entry_ref * (1 - tp_frac))
+            )
+            out = scan_barriers(m, entry_idx, long=long, stop=stop, tp=tp, deadline_ms=deadline_ms)
+            p_in = cost.execution_price(m.price(entry_ref), Side.BUY if long else Side.SELL)
+            p_out = cost.execution_price(m.price(out.exit_ref), Side.SELL if long else Side.BUY)
+            gross = sign * (p_out - p_in) / p_in
+            fees = cost.fee_rate(is_maker=False) * (1 + p_out / p_in)
+            exit_ms = int(m.open_ms[out.exit_index])
+            fund = _funding_return(
+                funding, m, entry_ms=entry_ms, exit_ms=exit_ms, direction=sign, entry_price=p_in
+            )
+            net = gross - fees + fund
+            rows.append(
+                {
+                    "symbol": sym,
+                    "decision_time": t,
+                    "direction": direction.value,
+                    "sigma": sigma,
+                    "stop_frac": stop_frac,
+                    "tp_frac": tp_frac,
+                    "entry_time_ms": entry_ms,
+                    "exit_time_ms": exit_ms,
+                    "exit_reason": out.reason,
+                    "ambiguous": out.ambiguous,
+                    "entry_price": p_in,
+                    "exit_price": p_out,
+                    "gross_ret": gross,
+                    "fee_ret": fees,
+                    "funding_ret": fund,
+                    "net_ret": net,
+                    "meta_label": int(net > 0),
+                    "is_zero": net == 0,
+                }
+            )
+    dec = pl.Decimal(38, 18)
+    df = pl.DataFrame(
+        rows,
+        schema={
+            "symbol": pl.String,
+            "decision_time": pl.Datetime("ms", "UTC"),
+            "direction": pl.String,
+            "sigma": pl.Float64,
+            "stop_frac": pl.Float64,
+            "tp_frac": pl.Float64,
+            "entry_time_ms": pl.Int64,
+            "exit_time_ms": pl.Int64,
+            "exit_reason": pl.String,
+            "ambiguous": pl.Boolean,
+            "entry_price": dec,
+            "exit_price": dec,
+            "gross_ret": dec,
+            "fee_ret": dec,
+            "funding_ret": dec,
+            "net_ret": dec,
+            "meta_label": pl.Int8,
+            "is_zero": pl.Boolean,
+        },
+    )
+    to_dt = pl.Datetime("ms")
+    return df.with_columns(
+        pl.col("entry_time_ms").cast(to_dt).dt.replace_time_zone("UTC").alias("entry_time"),
+        pl.col("exit_time_ms").cast(to_dt).dt.replace_time_zone("UTC").alias("label_end_time"),
+    ).drop("entry_time_ms", "exit_time_ms")
+
+
+__all__ = [
+    "BarrierOutcome",
+    "LabelSettings",
+    "MinuteArrays",
+    "hourly_volatility",
+    "label_events",
+    "load_label_settings",
+    "scan_barriers",
+]

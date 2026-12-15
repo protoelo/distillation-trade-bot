@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+
+from dtb.contracts.enums import Interval
+from dtb.costs.model import CostModel
+from dtb.data.parse import parse_funding, parse_klines
+from dtb.labeling.triple_barrier import (
+    LabelSettings,
+    MinuteArrays,
+    label_events,
+    load_label_settings,
+    scan_barriers,
+)
+from tests.data.helpers import T0_MS, kline_row
+from tests.engine.helpers import SETTINGS, zero_cost
+
+D = Decimal
+ROOT = Path(__file__).resolve().parents[2]
+T0 = datetime(2024, 1, 1, tzinfo=UTC)
+S = LabelSettings(
+    vol_ewm_span_hours=2,
+    vol_min_periods=2,
+    stop_mult=1.0,
+    take_profit_mult=1.5,
+    max_hold_hours=1,
+    price_int_scale=100_000_000,
+)
+
+
+def hourly(closes: list[str]) -> pl.DataFrame:
+    rows = [kline_row(i, Interval.H1, o=c, h=c, lo=c, c=c) for i, c in enumerate(closes)]
+    return parse_klines(rows, "BTCUSDT", Interval.H1, scale=10, publish_lag_ms=0)
+
+
+def minutes(prices: list[tuple[str, str, str, str]]) -> pl.DataFrame:
+    rows = [
+        kline_row(i, Interval.M1, o=o, h=h, lo=lo, c=c) for i, (o, h, lo, c) in enumerate(prices)
+    ]
+    return parse_klines(rows, "BTCUSDT", Interval.M1, scale=10, publish_lag_ms=0)
+
+
+def arrays(prices: list[tuple[str, str, str, str]]) -> MinuteArrays:
+    return MinuteArrays.from_frame(minutes(prices), 100)
+
+
+def test_config_loads() -> None:
+    s = load_label_settings(ROOT / "config" / "labeling.yaml")
+    assert s.max_hold_hours == 24
+
+
+# --- scan_barriers el hesabı (ölçek 100: 100,00 → 10000) ---
+
+
+def test_scan_stop_first_and_ambiguous() -> None:
+    m = arrays([("100", "100", "100", "100"), ("100", "104", "97", "100")])
+    out = scan_barriers(m, 0, long=True, stop=9800, tp=10300, deadline_ms=T0_MS + 10 * 60_000)
+    assert (out.reason, out.exit_index, out.exit_ref, out.ambiguous) == ("stop", 1, 9800, True)
+
+
+def test_scan_gap() -> None:
+    m = arrays([("100", "100", "100", "100"), ("95", "96", "94", "95")])
+    out = scan_barriers(m, 0, long=True, stop=9800, tp=10300, deadline_ms=T0_MS + 10 * 60_000)
+    assert (out.reason, out.exit_ref) == ("stop", 9500)
+
+
+def test_scan_short_tp() -> None:
+    m = arrays([("100", "100", "100", "100"), ("100", "100.5", "96", "97")])
+    out = scan_barriers(m, 0, long=False, stop=10200, tp=9700, deadline_ms=T0_MS + 10 * 60_000)
+    assert (out.reason, out.exit_ref) == ("take_profit", 9700)
+
+
+def test_scan_timeout_and_end() -> None:
+    m = arrays([("100", "100", "100", "100")] * 3 + [("101", "101", "101", "101")])
+    out = scan_barriers(m, 0, long=True, stop=9000, tp=11000, deadline_ms=T0_MS + 3 * 60_000)
+    assert (out.reason, out.exit_index, out.exit_ref) == ("timeout", 3, 10100)
+    out = scan_barriers(m, 0, long=True, stop=9000, tp=11000, deadline_ms=T0_MS + 99 * 60_000)
+    assert (out.reason, out.exit_ref) == ("end_of_data", 10100)
+
+
+def test_non_integral_price_rejected() -> None:
+    with pytest.raises(ValueError, match="tam sayı"):
+        MinuteArrays.from_frame(minutes([("100.001", "100.001", "100.001", "100.001")]), 100)
+
+
+# --- label_events: net getiri el hesabı ---
+
+
+def scenario() -> pl.DataFrame:
+    h = hourly(["100", "101", "100", "101", "100", "101", "100"])
+    m = minutes([("100", "100", "100", "100")] * (8 * 60))
+    f = parse_funding(
+        [
+            {
+                "symbol": "BTCUSDT",
+                "fundingRate": "0.0001",
+                "fundingTime": T0_MS + 4 * 3_600_000 + 30 * 60_000,
+            }
+        ],
+        "BTCUSDT",
+        scale=10,
+    )
+    return label_events(h, m, f, S, CostModel(SETTINGS))
+
+
+def test_label_timeout_net_hand_case() -> None:
+    df = scenario()
+    ev = df.filter(pl.col("decision_time") == T0 + timedelta(hours=4))
+    long = ev.filter(pl.col("direction") == "long").row(0, named=True)
+    short = ev.filter(pl.col("direction") == "short").row(0, named=True)
+    # Giriş 04:01 (gecikme 2 sn), çıkış 05:01 (H = 1 saat), fiyat düz 100 → zaman aşımı.
+    assert long["entry_time"] == T0 + timedelta(hours=4, minutes=1)
+    assert long["label_end_time"] == T0 + timedelta(hours=5, minutes=1)
+    assert long["exit_reason"] == "timeout"
+    # Long: giriş 100,03, çıkış 99,97; brüt −0,06/100,03; komisyon 0,0005 × 200/100,03 = 0,1/100,03;
+    # funding 04:30'da oran 0,0001, fiyat 100 → long öder 0,01/100,03. net = −0,17/100,03
+    assert long["entry_price"] == D("100.03")
+    assert long["exit_price"] == D("99.97")
+    assert long["net_ret"] == pytest.approx(D("-0.17") / D("100.03"), abs=D("1e-15"))
+    assert long["meta_label"] == 0
+    # Short: giriş 99,97, çıkış 100,03; brüt −0,06/99,97; komisyon 0,1/99,97; funding +0,01/99,97
+    assert short["net_ret"] == pytest.approx(D("-0.15") / D("99.97"), abs=D("1e-15"))
+
+
+def test_no_funding_outside_window() -> None:
+    df = scenario()
+    ev = df.filter(
+        (pl.col("decision_time") == T0 + timedelta(hours=5)) & (pl.col("direction") == "long")
+    ).row(0, named=True)
+    assert ev["funding_ret"] == 0
+    assert ev["net_ret"] == pytest.approx(D("-0.16") / D("100.03"), abs=D("1e-15"))
+
+
+def test_events_only_with_sigma() -> None:
+    df = scenario()
+    # İlk getiri 2. mumda; min_periods=2 → σ ilk kez 3. mumda (available_at 03:00).
+    assert df["decision_time"].min() == T0 + timedelta(hours=3)
+    assert set(df["direction"].unique()) == {"long", "short"}
+
+
+def test_take_profit_long_stop_short() -> None:
+    h = hourly(["100", "101", "100", "101"])
+    up = [("100", "100", "100", "100")] * (4 * 60 + 2) + [("150", "150", "150", "150")] * 120
+    df = label_events(h, minutes(up), parse_funding([], "BTCUSDT", scale=10), S, zero_cost())
+    ev = df.filter(pl.col("decision_time") == T0 + timedelta(hours=4))
+    long = ev.filter(pl.col("direction") == "long").row(0, named=True)
+    short = ev.filter(pl.col("direction") == "short").row(0, named=True)
+    assert long["exit_reason"] == "take_profit"
+    # TP seviyesinden dolar, gap avantajı sayılmaz: brüt ≈ tp_frac
+    assert float(long["gross_ret"]) == pytest.approx(long["tp_frac"], abs=1e-8)
+    assert short["exit_reason"] == "stop"
+    # Short stop gap ile açılıştan (150) → kayıp 50%
+    assert short["gross_ret"] == D("-0.5")
+    assert long["meta_label"] == 1 and short["meta_label"] == 0
+    assert np.isclose(long["stop_frac"] / long["tp_frac"], 1 / 1.5)
