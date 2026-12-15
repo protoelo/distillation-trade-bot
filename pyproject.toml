@@ -49,3 +49,8 @@ files = ["src", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+
+[[tool.mypy.overrides]]
+# Tip bilgisi yayınlamayan kütüphaneler; kenar kullanım, dönüşler numpy tipleriyle sarılır.
+module = ["hmmlearn.*", "sklearn.*", "scipy.*"]
+ignore_missing_imports = true
