@@ -464,8 +464,10 @@ def backtest_arm(
     for sym, inp in inputs.items():
         s = sig.filter(pl.col("symbol") == sym).rename({"sigma": "sigma_1h"}).drop("symbol")
         end = fold.test_end + max_hold + timedelta(hours=2)
+        # Bir saat önceden başla: test başındaki funding/değerleme için son kapanmış mum gerekir.
         bars = inp.bars_1m.filter(
-            (pl.col("open_time") >= fold.test_start) & (pl.col("open_time") < end)
+            (pl.col("open_time") >= fold.test_start - timedelta(hours=1))
+            & (pl.col("open_time") < end)
         )
         fund = inp.funding.filter(
             (pl.col("funding_time") >= fold.test_start) & (pl.col("funding_time") < end)

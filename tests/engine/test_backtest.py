@@ -109,3 +109,20 @@ def test_open_position_blocks_new_entries() -> None:
     bars = trend_bars(1)
     res = run(bars, signals(bars, 20, 0.9), funding_df([]))
     assert res.skipped.get("position_open", 0) > 0  # type: ignore[attr-defined]
+
+
+def test_funding_between_decision_and_entry_not_charged() -> None:
+    """Karar 01:00:00, giriş gecikmeyle 01:01'de; 01:00:00.014'teki funding sayılmaz."""
+    bars = trend_bars(days=2)
+    sig = signals(bars, 2, 0.9)  # tek karar: T0 + 1h
+    fund = pl.DataFrame(
+        {
+            "funding_time": [T0 + timedelta(hours=1, milliseconds=14)],
+            "funding_rate": pl.Series([D("0.01")], dtype=pl.Decimal(38, 10)),
+        }
+    ).with_columns(pl.col("funding_time").dt.cast_time_unit("ms"))
+    res = run(bars, sig, fund)
+    trades = res.trades  # type: ignore[attr-defined]
+    assert len(trades) == 1
+    assert trades[0].entry.time > T0 + timedelta(hours=1)
+    assert trades[0].funding == 0

@@ -186,7 +186,9 @@ def run_backtest(  # noqa: PLR0912, PLR0915 — olay döngüsü tek yerde okunur
             continue
         if kind == "funding":
             sym, rate = payload
-            if sym in open_pos:
+            # Pozisyon yalnız giriş dolumu funding anından önceyse funding öder/alır
+            # (karar ile gecikmeli giriş arasındaki funding sayılmaz; etiketlemeyle aynı kural).
+            if sym in open_pos and open_pos[sym].entry.time < t:
                 mark = closes[sym].at(t)
                 if mark is None:
                     raise ValueError(f"{sym} funding anında fiyat yok: {t}")
