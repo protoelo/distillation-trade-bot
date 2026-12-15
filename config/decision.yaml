@@ -1,0 +1,11 @@
+# Karar katmanı (plan Bölüm 04–05). Eşikler yalnız iç doğrulamada seçilir; burada başlangıç.
+direction:
+  min_score: 0.55             # aday yön skoru alt sınırı
+  min_margin: 0.05            # |skor_long − skor_short| alt sınırı
+calibration:
+  method: platt               # platt (referans) | isotonic
+  n_bins: 10                  # kalibrasyon eğrisi
+ev:
+  z: 1.645                    # ihtiyatlı alt sınırlar için tek yönlü %95
+  min_samples: 200            # rejim başına; azsa havuzlanmış geçmiş kullanılır
+  error_margin: 0.0           # net EV bu marjı aşmıyorsa işlem yok (getiri oranı)
