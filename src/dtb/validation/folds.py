@@ -33,6 +33,7 @@ class ValidationSettings(BaseModel):
     embargo_hours: Annotated[int, Field(ge=0)]
     teacher_horizon_hours: Annotated[int, Field(ge=0)]
     seeds: tuple[int, ...] = Field(min_length=5)
+    initial_equity_usdt: Annotated[int, Field(gt=0)] = 10_000
 
     @model_validator(mode="after")
     def _check(self) -> ValidationSettings:

@@ -166,3 +166,21 @@ def test_lgbm_params_seeded() -> None:
     p = LgbmSettings.model_validate(MS.direction.model_dump()).params("binary", 9)
     assert p["seed"] == 9 and p["deterministic"] is True and p["num_threads"] == 1
     assert "num_boost_round" not in p
+
+
+def test_filtered_is_causal_and_matches_forward() -> None:
+    x = regimes(300)
+    t = TeacherHMM.fit(x, TS, seed=4)
+    f = t.filtered_posteriors(x)
+    x2 = x.copy()
+    x2[200:] += 40.0
+    assert np.allclose(f[:200], t.filtered_posteriors(x2)[:200])
+    assert np.allclose(f.sum(axis=1), 1)
+
+
+def test_fit_with_lengths() -> None:
+    x = regimes(400)
+    t = TeacherHMM.fit(x, TS, seed=4, lengths=[200, 200])
+    assert t.bounded_posteriors(x[:200])[0].shape == (200, 2)
+    with pytest.raises(ValueError, match="lengths"):
+        TeacherHMM.fit(x, TS, seed=4, lengths=[100])

@@ -7,3 +7,4 @@ inner_folds: 3                  # Eğitim içi walk-forward (OOF ve eşik seçim
 embargo_hours: 24               # Test bitişinden sonra eğitimden çıkarılan süre (sonraki fold'lar için)
 teacher_horizon_hours: 12       # HMM sınırlı ufuk h; purge'a eklenir
 seeds: [11, 23, 37, 41, 53]     # Stokastik modeller için en az 5 seed
+initial_equity_usdt: 10000     # Backtest başlangıç sermayesi (araştırma varsayımı; gerçek hesap büyüklüğü değil)

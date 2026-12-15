@@ -42,8 +42,13 @@ class TeacherHMM:
     order: npt.NDArray[np.int64]  # sıralı durum k → ham durum order[k]
 
     @staticmethod
-    def fit(x_train: F64, settings: TeacherSettings, seed: int) -> TeacherHMM:
+    def fit(
+        x_train: F64, settings: TeacherSettings, seed: int, lengths: list[int] | None = None
+    ) -> TeacherHMM:
+        """lengths: art arda verilen bağımsız dizilerin (ör. sembol başına) uzunlukları."""
         _check(x_train, "x_train")
+        if lengths is not None and sum(lengths) != x_train.shape[0]:
+            raise ValueError("lengths toplamı satır sayısına eşit olmalı")
         if settings.order_states_by not in settings.observations:
             raise ValueError("order_states_by gözlemlerden biri olmalı")
         scaler = StandardScaler().fit(x_train)
@@ -55,7 +60,7 @@ class TeacherHMM:
             tol=settings.tol,
             random_state=seed,
         )
-        model.fit(xs)
+        model.fit(xs, lengths)
         col = settings.observations.index(settings.order_states_by)
         order = np.argsort(model.means_[:, col], kind="stable").astype(np.int64)
         return TeacherHMM(settings, scaler, model, order)
@@ -71,10 +76,16 @@ class TeacherHMM:
         )
         return out
 
-    def bounded_posteriors(self, x: F64) -> tuple[F64, npt.NDArray[np.bool_]]:
+    def filtered_posteriors(self, x: F64) -> F64:
+        """P(z_t | x_1..x_t): yalnız geçmişe bakan (nedensel) rejim olasılıkları (kol C)."""
+        return self.bounded_posteriors(x, horizon=0)[0]
+
+    def bounded_posteriors(
+        self, x: F64, horizon: int | None = None
+    ) -> tuple[F64, npt.NDArray[np.bool_]]:
         """(q, valid): q[t] = P(z_t | x_1..x_{t+h}), sıralı durum düzeninde."""
         _check(x, "x")
-        h = self.settings.horizon_hours
+        h = self.settings.horizon_hours if horizon is None else horizon
         xs = self.scaler.transform(x)
         log_b = self._log_emissions(xs)
         with np.errstate(divide="ignore"):  # sıfır olasılık → −inf, logsumexp doğru işler

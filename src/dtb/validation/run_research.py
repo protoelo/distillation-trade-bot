@@ -1,0 +1,202 @@
+"""Araştırma deneyini uçtan uca çalıştırır (holdout hariç).
+
+    uv run python -m dtb.validation.run_research [--seeds 11 23] [--folds 0 1] [--stress 1 2]
+
+Çıktı: artifacts/experiments/<zaman>_<config_hash>/ altında config kopyaları, meta.json
+(seed'ler, veri manifest hash'i, git commit, config hash), results.json ve fold raporları.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import time
+from collections.abc import Sequence
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+import structlog
+
+from dtb.config.settings import load_settings
+from dtb.contracts.clock import Clock, SystemClock
+from dtb.costs.model import CostModel, load_cost_settings
+from dtb.engine.decision import load_decision_settings
+from dtb.engine.instruments import load_instruments
+from dtb.features.engine import feature_columns
+from dtb.labeling.triple_barrier import label_events, load_label_settings
+from dtb.models.settings import load_model_settings
+from dtb.validation.folds import load_validation_settings, outer_folds, research_events
+from dtb.validation.metrics import summarize
+from dtb.validation.research import (
+    ARMS,
+    ResearchContext,
+    SymbolInputs,
+    backtest_arm,
+    configs_hash,
+    experiment_dir,
+    fold_signals,
+    git_commit,
+    wide_events,
+)
+
+log = structlog.get_logger(__name__)
+
+
+def _utc(d: Any) -> datetime:
+    return datetime(d.year, d.month, d.day, tzinfo=UTC)
+
+
+def load_symbol(root: Path, sym: str, holdout: datetime) -> tuple[pl.DataFrame, ...]:
+    """1h, 1m, funding ve özellikler. Karar anları holdout'tan önceyle sınırlanır."""
+    clean = root / "data" / "clean"
+    b1h = pl.read_parquet(clean / "klines" / f"{sym}_1h.parquet").filter(
+        pl.col("available_at") < holdout
+    )
+    b1m = pl.read_parquet(clean / "klines" / f"{sym}_1m.parquet")
+    fund = pl.read_parquet(clean / "fundingRate" / f"{sym}_events.parquet")
+    feats = pl.read_parquet(root / "data" / "features" / f"{sym}_1h_v1.parquet").filter(
+        pl.col("decision_time") < holdout
+    )
+    return b1h, b1m, fund, feats
+
+
+def chain(per_fold: list[dict[str, Any]], initial: float) -> dict[str, Any] | None:
+    """Fold'ların günlük getirilerini zincirleyip tüm araştırma dönemi metriklerini üretir."""
+    eq = [initial]
+    pnl: list[float] = []
+    for r in sorted(per_fold, key=lambda x: x["fold"]):
+        e = np.asarray(r["daily_equity"], dtype=np.float64)
+        if e.size < 2:
+            continue
+        eq.extend((eq[-1] * e[1:] / e[0]).tolist())
+        pnl.extend(r.get("trade_pnl_frac", []))
+    if len(eq) < 2:
+        return None
+    return asdict(summarize(np.asarray(eq), np.asarray(pnl, dtype=np.float64)))
+
+
+def main(argv: Sequence[str] | None = None, clock: Clock | None = None) -> Path:  # noqa: PLR0915
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", type=Path, default=Path.cwd())
+    ap.add_argument("--seeds", type=int, nargs="*")
+    ap.add_argument("--folds", type=int, nargs="*")
+    ap.add_argument("--stress", type=Decimal, nargs="*")
+    a = ap.parse_args(argv)
+    root: Path = a.root
+    cfg = root / "config"
+    clk = clock or SystemClock()
+
+    base = load_settings(cfg / "base.yaml")
+    costs = load_cost_settings(cfg / "costs.yaml")
+    specs = load_instruments(cfg / "instruments.yaml")
+    ls = load_label_settings(cfg / "labeling.yaml")
+    vs = load_validation_settings(cfg / "validation.yaml")
+    ms = load_model_settings(cfg / "models.yaml")
+    ds = load_decision_settings(cfg / "decision.yaml")
+    symbols = list(base.market.symbols)
+    seeds = a.seeds or list(vs.seeds)
+    stresses = a.stress or list(costs.stress_multipliers)
+    folds = [f for f in outer_folds(vs) if a.folds is None or f.index in a.folds]
+    holdout = _utc(vs.holdout_start)
+    max_hold = timedelta(hours=ls.max_hold_hours)
+    equity0 = Decimal(vs.initial_equity_usdt)
+
+    out_dir = experiment_dir(root, configs_hash(cfg), clk.now())
+    shutil.copytree(cfg, out_dir / "config")
+    manifest = root / "data" / "manifest.json"
+    meta = {
+        "created_at": clk.now().isoformat(),
+        "git_commit": git_commit(root),
+        "config_hash": configs_hash(cfg),
+        "data_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        "seeds": seeds,
+        "folds": [{k: str(v) for k, v in asdict(f).items()} for f in folds],
+        "stress": [str(s) for s in stresses],
+        "symbols": symbols,
+        "holdout_start": vs.holdout_start.isoformat(),
+        "note": "Holdout bu deneyde kullanılmadı.",
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    t0 = time.monotonic()
+    inputs: dict[str, SymbolInputs] = {}
+    wide = []
+    feats: list[str] = []
+    base_cost = CostModel(costs)
+    for sym in symbols:
+        b1h, b1m, fund, ft = load_symbol(root, sym, holdout)
+        labels = label_events(b1h, b1m, fund, ls, base_cost)
+        w = wide_events(labels, ft, b1h)
+        feats = feature_columns(ft)
+        wide.append(w)
+        inputs[sym] = SymbolInputs(
+            sym,
+            w,
+            b1m.select("open_time", "open", "high", "low", "close"),
+            fund.select("funding_time", "funding_rate"),
+            specs[sym],
+        )
+        log.info("labels", symbol=sym, events=w.height, sec=round(time.monotonic() - t0, 1))
+    events = research_events(pl.concat(wide).sort("symbol", "decision_time"), vs)
+
+    per: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+    reports = []
+    for seed in seeds:
+        ctx = ResearchContext(feats=feats, ms=ms, seed=seed, symbols=symbols)
+        for fold in folds:
+            sigs, rep = fold_signals(events, fold, vs, ds, ctx)
+            reports.append({"seed": seed, **rep})
+            for arm, sig in sigs.items():
+                if arm == "A" and seed != seeds[0]:
+                    continue  # momentum seed'den bağımsız
+                for st in stresses:
+                    r = backtest_arm(
+                        sig,
+                        inputs,
+                        fold,
+                        arm,
+                        stress=st,
+                        initial_equity=equity0,
+                        ds=ds,
+                        limits=base.risk,
+                        cost_settings=costs,
+                        max_hold=max_hold,
+                    )
+                    per.setdefault((arm, str(st), seed), []).append(r)
+            log.info("fold", seed=seed, fold=fold.index, sec=round(time.monotonic() - t0, 1))
+            (out_dir / "fold_reports.json").write_text(
+                json.dumps(reports, indent=2, default=str), encoding="utf-8"
+            )
+
+    results = []
+    for (arm, st, seed), rs in sorted(per.items()):
+        results.append(
+            {
+                "arm": arm,
+                "stress": st,
+                "seed": seed,
+                "chained": chain(rs, float(equity0)),
+                "folds": [{k: v for k, v in r.items() if k != "daily_equity"} for r in rs],
+            }
+        )
+    (out_dir / "results.json").write_text(
+        json.dumps(results, indent=2, default=str), encoding="utf-8"
+    )
+    with (out_dir / "daily_equity.json").open("w", encoding="utf-8") as fh:
+        json.dump(
+            {f"{a}|{s}|{sd}": [r["daily_equity"] for r in rs] for (a, s, sd), rs in per.items()},
+            fh,
+        )
+    log.info("done", dir=str(out_dir), arms=list(ARMS), sec=round(time.monotonic() - t0, 1))
+    return out_dir
+
+
+if __name__ == "__main__":
+    main()
