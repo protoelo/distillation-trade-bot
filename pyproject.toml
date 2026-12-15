@@ -39,12 +39,17 @@ src = ["src", "tests"]
 select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "DTZ", "PL"]
 ignore = ["PLR2004", "PLR0913", "RUF001", "RUF002", "RUF003"]
 
+[tool.ruff.lint.per-file-ignores]
+# Dış denetimden geldiği gibi tutulan test dosyası (içerik değiştirilmez).
+"tests/audit/test_dtb_denetim.py" = ["ALL"]
+
 [tool.mypy]
 strict = true
 python_version = "3.11"
 mypy_path = "src"
 plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
+exclude = ["tests/audit/test_dtb_denetim\\.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
