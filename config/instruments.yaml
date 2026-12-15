@@ -1,0 +1,3 @@
+# Borsa filtreleri (GET /fapi/v1/exchangeInfo → symbols[].filters). Değerler doğrulanmış
+# exchangeInfo anlık görüntüsünden doldurulmalı; tahmin yazılmaz.
+instruments: {}
