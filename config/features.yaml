@@ -1,0 +1,11 @@
+# Feature engine (K1). Tüm pencereler saat cinsinden ve yalnız geçmişe bakar.
+# Değiştirmek feature şemasını ve config_hash'i değiştirir; yalnız iç doğrulamada seçilir.
+version: 1
+return_windows: [1, 4, 12, 24, 72]
+volatility_windows: [24, 72]
+range_window: 24              # (en yüksek − en düşük) / kapanış, son N saat
+extreme_windows: [24, 72]     # kapanışın son N saatlik tepe/dibe uzaklığı (log)
+volume_z_window: 168          # log hacim z-skoru
+ema_spans: [12, 48]           # log(kapanış / EMA)
+include_calendar: true        # saat ve gün sin/cos
+include_funding: true         # t'de bilinen son funding oranı ve aralığı

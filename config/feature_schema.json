@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "columns": {
+    "ret_1h": "Float64",
+    "ret_4h": "Float64",
+    "ret_12h": "Float64",
+    "ret_24h": "Float64",
+    "ret_72h": "Float64",
+    "vol_24h": "Float64",
+    "vol_72h": "Float64",
+    "range_24h": "Float64",
+    "from_high_24h": "Float64",
+    "from_low_24h": "Float64",
+    "from_high_72h": "Float64",
+    "from_low_72h": "Float64",
+    "volume_z_168h": "Float64",
+    "taker_buy_ratio_1h": "Float64",
+    "ema_gap_12h": "Float64",
+    "ema_gap_48h": "Float64",
+    "hour_sin": "Float64",
+    "hour_cos": "Float64",
+    "dow_sin": "Float64",
+    "dow_cos": "Float64",
+    "funding_rate_last": "Float64",
+    "funding_interval_h": "Float64",
+    "hours_since_funding": "Float64"
+  },
+  "settings": {
+    "version": 1,
+    "return_windows": [
+      1,
+      4,
+      12,
+      24,
+      72
+    ],
+    "volatility_windows": [
+      24,
+      72
+    ],
+    "range_window": 24,
+    "extreme_windows": [
+      24,
+      72
+    ],
+    "volume_z_window": 168,
+    "ema_spans": [
+      12,
+      48
+    ],
+    "include_calendar": true,
+    "include_funding": true
+  },
+  "schema_hash": "5feded076d453e9244f1572f26c92a4af92a8217722f77511f68498585068903"
+}
