@@ -1,0 +1,23 @@
+# Distillation Trade Bot V1.1 — temel ayarlar.
+# Risk değerleri CLAUDE.md "Başlangıç risk sınırları" tablosuyla birebir aynı olmalı.
+# Oranlar kesir olarak yazılır: 0.0025 = %0,25.
+
+allow_live: false   # DEĞİŞTİRME (CLAUDE.md kural 10)
+
+market:
+  symbols: [BTCUSDT, ETHUSDT]
+  decision_interval: 1h
+  simulation_interval: 1m
+
+risk:
+  max_gross_leverage: 2
+  micro_live_max_gross_leverage: 1
+  trade_risk: 0.0025
+  portfolio_stressed_open_risk: 0.0075
+  same_direction_btc_eth_risk: 0.0050
+  daily_loss_limit: 0.015
+  weekly_loss_limit: 0.04
+  drawdown_warn: 0.05
+  drawdown_stop: 0.10
+  margin_mode: isolated
+  require_exchange_stop: true

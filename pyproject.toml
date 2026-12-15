@@ -1,0 +1,46 @@
+[project]
+name = "dtb"
+version = "0.1.0"
+description = "Distillation Trade Bot V1.1 — araştırma ve yazılım projesi"
+requires-python = ">=3.11"
+dependencies = [
+    "polars==2.2.0",
+    "pydantic==2.14.4",
+    "pyyaml==6.0.5",
+    "structlog==26.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.7",
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "types-PyYAML==6.0.12.20261206",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dtb"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "DTZ", "PL"]
+ignore = ["PLR2004", "PLR0913", "RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
