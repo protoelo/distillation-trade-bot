@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import itertools
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import polars as pl
+
+from dtb.config import load_settings
+from dtb.contracts.enums import Direction
+from dtb.costs.model import CostModel
+from dtb.engine.backtest import SymbolData, run_backtest
+from dtb.engine.decision import load_decision_settings
+from tests.engine.helpers import SETTINGS, SPEC, T0
+
+D = Decimal
+ROOT = Path(__file__).resolve().parents[2]
+DS = load_decision_settings(ROOT / "config" / "decision.yaml")
+LIMITS = load_settings(ROOT / "config" / "base.yaml").risk
+
+
+def trend_bars(days: int = 3, step: str = "0.01") -> pl.DataFrame:
+    n = days * 1440
+    px = [D(100) + D(step) * i for i in range(n)]
+    dec = pl.Decimal(38, 10)
+    return pl.DataFrame(
+        {
+            "open_time": [T0 + timedelta(minutes=i) for i in range(n)],
+            "open": pl.Series(px, dtype=dec),
+            "high": pl.Series([p + D("0.05") for p in px], dtype=dec),
+            "low": pl.Series([p - D("0.05") for p in px], dtype=dec),
+            "close": pl.Series([p + D(step) for p in px], dtype=dec),
+        }
+    ).with_columns(pl.col("open_time").dt.cast_time_unit("ms"))
+
+
+def signals(bars: pl.DataFrame, hours: int, long_score: float) -> pl.DataFrame:
+    rows = []
+    for h in range(1, hours):
+        t = T0 + timedelta(hours=h)
+        ref = bars.filter(pl.col("open_time") == t - timedelta(minutes=1))["close"][0]
+        rows.append(
+            {
+                "decision_time": t,
+                "score_long": long_score,
+                "score_short": 1 - long_score,
+                "sigma_1h": 0.01,
+                "stop_frac": 0.01,
+                "tp_frac": 0.02,
+                "reference_price": ref,
+            }
+        )
+    return pl.DataFrame(rows).with_columns(
+        pl.col("decision_time").dt.cast_time_unit("ms"),
+        pl.col("reference_price").cast(pl.Decimal(38, 10)),
+    )
+
+
+def funding_df(times: list[int], rate: str = "0.0001") -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "funding_time": pl.Series(
+                [T0 + timedelta(hours=h) for h in times], dtype=pl.Datetime("us", "UTC")
+            ),
+            "funding_rate": pl.Series([D(rate)] * len(times), dtype=pl.Decimal(38, 10)),
+        }
+    ).with_columns(pl.col("funding_time").dt.cast_time_unit("ms"))
+
+
+def run(bars: pl.DataFrame, sig: pl.DataFrame, fund: pl.DataFrame) -> object:
+    return run_backtest(
+        [SymbolData("BTCUSDT", sig, bars, fund, SPEC)],
+        initial_equity=D(10000),
+        settings=DS,
+        limits=LIMITS,
+        cost=CostModel(SETTINGS),
+        use_meta=False,
+        max_hold=timedelta(hours=24),
+    )
+
+
+def test_uptrend_long_trades_and_accounting_identity() -> None:
+    bars = trend_bars()
+    res = run(bars, signals(bars, 60, 0.9), funding_df([8, 16, 24, 32, 40, 48]))
+    trades = res.trades  # type: ignore[attr-defined]
+    assert trades, "en az bir işlem bekleniyordu"
+    assert all(tr.direction is Direction.LONG for tr in trades)
+    # Pozisyonlar çakışmaz: her giriş önceki çıkıştan sonra.
+    for a, b in itertools.pairwise(trades):
+        assert b.entry.time >= a.exit.fill.time
+    # Muhasebe özdeşliği: son equity = başlangıç + Σ işlem PnL + Σ funding (hepsi kapalıysa).
+    eq = res.daily_equity["equity"][-1]  # type: ignore[attr-defined]
+    total = sum((tr.pnl + tr.funding for tr in trades), D(0))
+    assert abs(D(repr(eq)) - (D(10000) + total)) < D("1e-6")
+    # Long, pozitif funding'de öder.
+    assert all(tr.funding <= 0 for tr in trades)
+    assert any(tr.funding < 0 for tr in trades)
+
+
+def test_flat_scores_no_trades() -> None:
+    bars = trend_bars(1)
+    res = run(bars, signals(bars, 20, 0.5), funding_df([8]))
+    assert res.trades == []  # type: ignore[attr-defined]
+    assert res.skipped["flat_signal"] == 19  # type: ignore[attr-defined]
+
+
+def test_open_position_blocks_new_entries() -> None:
+    bars = trend_bars(1)
+    res = run(bars, signals(bars, 20, 0.9), funding_df([]))
+    assert res.skipped.get("position_open", 0) > 0  # type: ignore[attr-defined]
