@@ -1,4 +1,5 @@
 # Veri katmanı ayarları (K1). Uç noktalar docs/binance/ dokümanından alınmıştır.
+# Not: bu bulut ortamından fapi.binance.com coğrafi kısıtlı; tarihsel veri yalnız arşivden alınır.
 
 symbols: [BTCUSDT, ETHUSDT]
 start_date: 2020-01-01        # Tarihsel indirmenin başlangıcı (UTC, dahil)
@@ -7,6 +8,7 @@ archive:
   base_url: https://data.binance.vision/
   kline_intervals: [1h, 1m]
   mark_price_intervals: [1m]
+  timeout_s: 60               # Aylık 1m zip'leri birkaç MB
 
 rest:
   base_url: https://fapi.binance.com

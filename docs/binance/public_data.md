@@ -21,8 +21,24 @@ Kaynak: github.com/binance/binance-public-data (commit d571690, 2026-10-16), `RE
 Open time | Open | High | Low | Close | Volume | Close time | Quote asset volume | Number of trades |
 Taker buy base asset volume | Taker buy quote asset volume | Ignore
 
+## fundingRate arşivi (repo README'sinde YOK; resmi arşivde gözlendi, 2026-12-15)
+- Varlığı resmi bucket listesinden doğrulandı:
+  `https://s3-ap-northeast-1.amazonaws.com/data.binance.vision?delimiter=/&prefix=data/futures/um/monthly/`
+  → `aggTrades, bookTicker, fundingRate, indexPriceKlines, klines, markPriceKlines, premiumIndexKlines, trades`.
+- Yol: `data/futures/um/monthly/fundingRate/{SYMBOL}/{SYMBOL}-fundingRate-{YYYY}-{MM}.zip` (+ `.CHECKSUM`);
+  interval klasörü yok. BTCUSDT için 2020-01'den itibaren aylık dosyalar var.
+- CSV başlığı (gözlenen): `calc_time,funding_interval_hours,last_funding_rate`
+  - `calc_time`: funding zamanı (ms). `funding_interval_hours`: o andaki funding aralığı (saat).
+  - REST `/fapi/v1/fundingRate` ile farkı: mark fiyatı ve `rateType` yok.
+- Başlık satırı: yeni dosyalarda var, eski dosyalarda yok olabilir; yükleyici başlık varsa birebir doğrular.
+- `bookTicker` arşivi de var (BTCUSDT 2023-05 … 2024-04 arası gözlendi): sınırlı dönem için tarihsel bid/ask.
+
+## Kline/markPriceKlines CSV başlığı (gözlenen)
+`open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore`
+markPriceKlines aynı başlığı kullanır; volume ve sonraki alanlar 0.
+
 ## Notlar
+- Bu bulut ortamından `fapi.binance.com` coğrafi kısıtlama cevabı veriyor (Binance şartları "b. Eligibility").
+  Tarihsel veri yalnız arşivden alınır; kısıtlamayı aşmaya çalışılmaz.
 - README: SPOT verisinde 2025-01-01'den itibaren zaman damgası **mikrosaniye**. Futures için böyle bir
   not yok; yükleyici yine de birimi değer büyüklüğünden kontrol edip uyuşmazlıkta hata vermeli.
-- Funding geçmişi bu repodaki indirme betiklerinde yok → REST `GET /fapi/v1/fundingRate` kullanılacak.
-- data.binance.vision bu bulut ortamının ağ izinlerinde henüz yok; indirme adımında izin gerekecek.
