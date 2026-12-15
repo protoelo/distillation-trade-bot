@@ -36,7 +36,8 @@ KLINE_ARCHIVE_HEADER: Final = (
 )
 INTERVAL_MS: Final[Mapping[Interval, int]] = {Interval.M1: 60_000, Interval.H1: 3_600_000}
 
-# ms damgası makul aralıkta mı: 2015-01-01 ile 2100-01-01 arası. µs gelirse bu aralığın çok dışında kalır.
+# ms damgası makul aralıkta mı: 2015-01-01 ile 2100-01-01 arası.
+# µs gelirse bu aralığın çok dışında kalır.
 _MIN_MS: Final = 1_420_070_400_000
 _MAX_MS: Final = 4_102_444_800_000
 
@@ -74,7 +75,9 @@ def to_ms(value: object, field: str) -> int:
     except ValueError as exc:
         raise DataError(DataErrorReason.BAD_NUMBER, f"{field}: {value!r}") from exc
     if not _MIN_MS <= ms <= _MAX_MS:
-        raise DataError(DataErrorReason.TIME_UNIT, f"{field}={ms} ms aralığında değil (µs olabilir)")
+        raise DataError(
+            DataErrorReason.TIME_UNIT, f"{field}={ms} ms aralığında değil (µs olabilir)"
+        )
     return ms
 
 
@@ -83,8 +86,8 @@ def _decimal_series(name: str, values: list[Decimal], scale: int) -> pl.Series:
 
 
 def _utc_series(name: str, values: list[int]) -> pl.Series:
-    return pl.Series(name, values, dtype=pl.Int64).cast(pl.Datetime("ms")).dt.replace_time_zone(
-        "UTC"
+    return (
+        pl.Series(name, values, dtype=pl.Int64).cast(pl.Datetime("ms")).dt.replace_time_zone("UTC")
     )
 
 
@@ -169,7 +172,10 @@ def parse_mark_price_klines(
     scale: int,
     publish_lag_ms: int,
 ) -> pl.DataFrame:
-    """/fapi/v1/markPriceKlines satırları → tablo. Kullanılan alanlar: 0 open_time, 1-4 OHLC, 6 close_time."""
+    """/fapi/v1/markPriceKlines satırları → tablo.
+
+    Kullanılan alanlar: 0 open_time, 1-4 OHLC, 6 close_time.
+    """
     opens: list[int] = []
     closes: list[int] = []
     ohlc: dict[str, list[Decimal]] = {"open": [], "high": [], "low": [], "close": []}
@@ -210,11 +216,14 @@ def parse_funding(records: Sequence[Mapping[str, Any]], symbol: str, *, scale: i
                 DataErrorReason.SCHEMA_MISMATCH, f"kayıt {i}: eksik={missing} bilinmeyen={unknown}"
             )
         if rec["symbol"] != symbol:
-            raise DataError(DataErrorReason.SYMBOL_MISMATCH, f"kayıt {i}: {rec['symbol']} != {symbol}")
+            raise DataError(
+                DataErrorReason.SYMBOL_MISMATCH, f"kayıt {i}: {rec['symbol']} != {symbol}"
+            )
         times.append(to_ms(rec["fundingTime"], "fundingTime"))
         rates.append(to_decimal(rec["fundingRate"], scale, "fundingRate"))
         mark = rec.get("markPrice")
-        # Eski funding kayıtlarında markPrice boş gelebilir; boş değer None olarak saklanır, uydurulmaz.
+        # Eski funding kayıtlarında markPrice boş gelebilir;
+        # boş değer None olarak saklanır, uydurulmaz.
         marks.append(None if mark in (None, "") else to_decimal(mark, scale, "markPrice"))
         types.append(rec.get("rateType"))
     n = len(records)

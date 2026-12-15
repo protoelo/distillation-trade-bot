@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from dtb.data.parse import INTERVAL_MS
 from dtb.contracts.enums import Interval
+from dtb.data.parse import INTERVAL_MS
 
 T0_MS = 1_704_067_200_000  # 2024-01-01T00:00:00Z
 

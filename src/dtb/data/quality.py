@@ -67,8 +67,10 @@ def find_gaps(df: pl.DataFrame, interval: Interval) -> pl.DataFrame:
             pl.col("open_time"),
         )
         .with_columns(
-            ((pl.col("open_time") - pl.col("prev_open_time")).dt.total_milliseconds() // step_ms - 1)
-            .alias("missing_bars")
+            (
+                (pl.col("open_time") - pl.col("prev_open_time")).dt.total_milliseconds() // step_ms
+                - 1
+            ).alias("missing_bars")
         )
         .filter(pl.col("missing_bars") > 0)
     )

@@ -17,7 +17,7 @@ import argparse
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -140,7 +140,7 @@ def _parser(job: Job, symbol: str, s: DataSettings) -> Callable[[list[list[str]]
     )
 
 
-def download_file(
+def download_file(  # noqa: PLR0917 — iç yardımcı, tek çağıran run_job
     fetcher: ByteFetcher, s: DataSettings, job: Job, symbol: str, period: ArchivePeriod, day: date
 ) -> tuple[str, str, pl.DataFrame] | None:
     base = str(s.archive.base_url)
@@ -164,7 +164,7 @@ def download_file(
     return url, digest, _parser(job, symbol, s)(rows)
 
 
-def run_job(
+def run_job(  # noqa: PLR0917 — iç yardımcı, tek çağıran run
     fetcher: ByteFetcher, s: DataSettings, job: Job, symbol: str, out: Path, today: date
 ) -> JobResult:
     """Aylık arşivler start_date'ten geçen aya kadar; içinde bulunulan ay günlük arşivlerden
@@ -215,7 +215,10 @@ def consolidate(
         check_funding(df)
         report["interval_hours_counts"] = {
             str(k): int(v)
-            for k, v in df.group_by("funding_interval_hours").len().sort("funding_interval_hours").iter_rows()
+            for k, v in df.group_by("funding_interval_hours")
+            .len()
+            .sort("funding_interval_hours")
+            .iter_rows()
         }
     else:
         check_bars(df, job.interval, allow_gaps=True)
@@ -223,7 +226,11 @@ def consolidate(
         report["gap_count"] = gaps.height
         report["missing_bars_total"] = int(gaps["missing_bars"].sum() or 0)
         report["largest_gaps"] = [
-            {"after": str(r["prev_open_time"]), "before": str(r["open_time"]), "missing": int(r["missing_bars"])}
+            {
+                "after": str(r["prev_open_time"]),
+                "before": str(r["open_time"]),
+                "missing": int(r["missing_bars"]),
+            }
             for r in gaps.sort("missing_bars", descending=True).head(10).iter_rows(named=True)
         ]
     clean = out / "clean" / job.dataset.value / f"{symbol}_{job.tag}.parquet"
@@ -278,7 +285,11 @@ def run(s: DataSettings, fetcher: ByteFetcher, out: Path, clock: Clock) -> Manif
     write_manifest(manifest, out / "manifest.json")
     (out / "quality_report.json").write_text(
         json.dumps(
-            {"manifest_hash": manifest.manifest_hash(), "generated_at": str(clock.now()), "jobs": reports},
+            {
+                "manifest_hash": manifest.manifest_hash(),
+                "generated_at": str(clock.now()),
+                "jobs": reports,
+            },
             indent=2,
             ensure_ascii=False,
         ),
@@ -288,7 +299,9 @@ def run(s: DataSettings, fetcher: ByteFetcher, out: Path, clock: Clock) -> Manif
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Tarihsel USDⓈ-M verisini data.binance.vision'dan indir.")
+    ap = argparse.ArgumentParser(
+        description="Tarihsel USDⓈ-M verisini data.binance.vision'dan indir."
+    )
     ap.add_argument("--config", type=Path, default=Path("config/data.yaml"))
     ap.add_argument("--out", type=Path, default=Path("data"))
     args = ap.parse_args(argv)

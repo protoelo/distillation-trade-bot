@@ -11,6 +11,7 @@ from dtb.data.errors import DataError, DataErrorReason
 from dtb.data.parse import (
     ms_to_utc,
     parse_funding,
+    parse_funding_archive,
     parse_klines,
     parse_mark_price_klines,
     to_decimal,
@@ -145,8 +146,6 @@ def test_utc_to_ms_naive_rejected() -> None:
 
 
 def test_funding_archive() -> None:
-    from dtb.data.parse import parse_funding_archive
-
     df = parse_funding_archive([[str(T0_MS), "4", "-0.00012359"]], "BTCUSDT", scale=10)
     r = df.row(0, named=True)
     assert r["available_at"] == r["funding_time"] == T0
@@ -157,7 +156,5 @@ def test_funding_archive() -> None:
 
 
 def test_funding_archive_bad_hours() -> None:
-    from dtb.data.parse import parse_funding_archive
-
     with pytest.raises(DataError):
         parse_funding_archive([[str(T0_MS), "0", "0.1"]], "BTCUSDT", scale=10)

@@ -41,7 +41,7 @@ def archive_file_name(
     return f"{symbol.upper()}-{middle}-{stamp}.zip"
 
 
-def archive_url(
+def archive_url(  # noqa: PLR0917 — URL bileşenleri sırayla okunur; çağrılar testli
     base_url: str,
     dataset: ArchiveDataset,
     symbol: str,
@@ -69,7 +69,9 @@ def verify_checksum(payload: bytes, checksum_text: str, expected_file_name: str)
     """`.CHECKSUM` içeriği "<sha256>  <dosya>" biçimindedir; uyuşmazlık hata verir."""
     parts = checksum_text.strip().split()
     if len(parts) != 2:
-        raise DataError(DataErrorReason.BAD_ARCHIVE, f"CHECKSUM biçimi beklenmiyor: {checksum_text!r}")
+        raise DataError(
+            DataErrorReason.BAD_ARCHIVE, f"CHECKSUM biçimi beklenmiyor: {checksum_text!r}"
+        )
     expected_hash, name = parts[0].lower(), parts[1].lstrip("*")
     if name != expected_file_name:
         raise DataError(

@@ -1,7 +1,8 @@
 """USDⓈ-M public market-data REST istemcisi (yalnızca okuma, anahtar yok).
 
 Uç noktalar ve limitler `docs/binance/rest_market_data.md` ve `general_info.md` dosyalarındandır.
-Ağ G/Ç'si `Transport`, bekleme `Sleeper`, saat `Clock` arayüzüyle dışarıdan verilir; testler ağsızdır.
+Ağ G/Ç'si `Transport`, bekleme `Sleeper`, saat `Clock` arayüzüyle dışarıdan verilir;
+testler ağsızdır.
 """
 
 from __future__ import annotations
