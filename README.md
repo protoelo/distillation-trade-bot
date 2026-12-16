@@ -51,6 +51,22 @@ uv run python -m dtb.validation.run_search artifacts/experiments/<aday_klasörle
 
 Çıktılar `artifacts/experiments/<tarih>_<config_hash>/` altına yazılır.
 
+### Trend v4 (TradingView stratejisinin Python karşılığı)
+
+TradingView'daki "scalpingmert trend v4" Pine stratejisinin aynısı; model yok, A–G kollarından bağımsız bir referans. Günlük trend + trend EMA + Donchian kırılımı + ADX ile giriş, ATR başlangıç stopu ve chandelier trailing ile çıkış. Ayarlar: [`config/trend_v4.yaml`](config/trend_v4.yaml). Maliyetler `costs.yaml`'dan (×1 / ×1,5 / ×2 stres), funding gerçek veriden.
+
+```bash
+uv run python -m dtb.data.download             # bir kez: veri yoksa
+uv run python -m dtb.validation.run_trend_v4   # BTC+ETH, 1h ve 4h, tüm stresler
+uv run python -m dtb.validation.run_trend_v4 --symbols BTCUSDT --tf 1 --stress 1
+```
+
+Ekrana dönem başına getiri, al-tut, MDD, profit factor, kazanma oranı, işlem sayısı ve Sharpe yazar. Ayrıntılar `artifacts/experiments/<tarih>_<hash>_trend_v4/` altındaki `results.json` ve `trades.csv` dosyalarındadır.
+
+- **in_sample** = 2020-03 → `in_sample_end` (2024-01-01): parametreler yalnız buna bakılarak değiştirilir.
+- **out_of_sample** = `in_sample_end` → 2026-06-01: dokunulmadan kontrol edilir.
+- Holdout (2026-06-01 ve sonrası) okunmaz.
+
 ## Gizli bilgiler
 
 Anahtarlar yalnızca `.env` dosyasından okunur ve yalnızca testnet içindir. Şablon: [`.env.example`](.env.example). `.env` asla commit edilmez.
