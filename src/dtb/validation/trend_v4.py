@@ -270,6 +270,7 @@ class Trade:
     pnl: float  # fiyat farkı − komisyonlar + funding (USDT)
     funding: float
     reason: str  # stop | reverse
+    symbol: str = ""
 
 
 @dataclass(frozen=True, slots=True)

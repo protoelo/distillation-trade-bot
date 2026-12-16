@@ -14,7 +14,7 @@ adx_hours: 56             # ATR ve ADX uzunluğu (4h'de 14 bar)
 adx_min: 20
 sl_mult_4h: 2.0           # Başlangıç stop = sl_mult × ATR (4h cinsinden)
 ch_mult_4h: 3.0           # Chandelier trailing = en iyi fiyat − ch_mult × ATR
-risk_per_trade: 0.02      # Pine stratejisiyle aynı; botun %0,25 işlem riskinden FARKLIDIR
-max_notional_frac: 0.98   # Pozisyon en fazla 1x sermaye (kaldıraçsız)
+risk_per_trade: 0.02      # Yalnız "tv" kolu (Pine ile aynı). "bot" kolları base.yaml trade_risk kullanır
+max_notional_frac: 0.98   # Yalnız "tv" kolu: pozisyon en fazla 1x sermaye
 allow_shorts: true
 in_sample_end: 2024-01-01
