@@ -51,6 +51,34 @@ uv run python -m dtb.validation.run_search artifacts/experiments/<aday_klasörle
 
 Çıktılar `artifacts/experiments/<tarih>_<config_hash>/` altına yazılır.
 
+### Trend v4 (TradingView stratejisi + botun risk katmanı)
+
+TradingView'daki "scalpingmert trend v4" Pine stratejisinin Python karşılığı; model yok, A–G kollarından bağımsız. Günlük trend + trend EMA + Donchian kırılımı + ADX ile giriş, ATR başlangıç stopu ve chandelier trailing ile çıkış. Ayarlar: [`config/trend_v4.yaml`](config/trend_v4.yaml).
+
+Aynı sinyallerle üç kol koşulur:
+
+| Kol | Ne yapar |
+|---|---|
+| `tv` | TradingView'daki gibi: her sembol ayrı hesap, işlem riski %2, kayıp limiti yok |
+| `bot` | BTC+ETH tek hesap. Her giriş botun `decide()` fonksiyonundan ve Risk Governor'dan geçer: işlem riski %0,25, portföy ve aynı yön bütçesi, 2x kaldıraç, vol cap, lot yuvarlama, DD %10 durdurma, günlük %1,5 / haftalık %4 kayıp limiti (`base.yaml`, `decision.yaml`) |
+| `bot_limitsiz` | `bot` ile aynı boyutlandırma, kayıp limitleri kapalı: limitlerin etkisini ayrı gösterir |
+
+Çıkışlar (stop, trailing, ters sinyalde kapanış) reduce-only'dir, hiçbir limit engellemez. Açık pozisyonun riski trailing stop'a göre güncellenir; stop yaklaştıkça bütçe serbest kalır. Maliyetler `costs.yaml`'dan (×1 / ×1,5 / ×2 stres), funding gerçek veriden.
+
+```bash
+uv run python -m dtb.data.download             # bir kez: veri yoksa
+uv run python -m dtb.validation.run_trend_v4   # 1h ve 4h, tüm stresler, üç kol
+uv run python -m dtb.validation.run_trend_v4 --tf 4 --stress 1
+```
+
+Risk seviyeleri farklı olduğu için kolları **getiriyle değil Sharpe ve Calmar** (yıllık getiri / MDD) ile karşılaştırın. Tablonun altında `bot` kolunun DD durdurmasına çarptığı tarih ve atlanan sinyallerin nedenleri yazar. Ayrıntılar `artifacts/experiments/<tarih>_<hash>_trend_v4/` altında: `results.json`, `trades.csv`, `equity.csv`.
+
+- **in_sample** = 2020-03 → `in_sample_end` (2024-01-01): parametreler yalnız buna bakılarak değiştirilir.
+- **out_of_sample** = `in_sample_end` → 2026-06-01: dokunulmadan kontrol edilir.
+- Holdout (2026-06-01 ve sonrası) okunmaz.
+
+Bilinen yaklaşıklıklar: stop dolumu 1m yerine strateji mumuyla (gap'te açılıştan), funding mum içi sırası yok, fiyat hesapları float64 (emir/muhasebe Decimal'i değil).
+
 ## Gizli bilgiler
 
 Anahtarlar yalnızca `.env` dosyasından okunur ve yalnızca testnet içindir. Şablon: [`.env.example`](.env.example). `.env` asla commit edilmez.
