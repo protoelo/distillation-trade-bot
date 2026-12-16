@@ -79,9 +79,22 @@ def test_pbo_extremes() -> None:
 def test_align_matches_by_calendar_day_not_position() -> None:
     from dtb.validation.run_search import _align  # noqa: PLC0415
 
-    a = (["2024-01-01", "2024-01-02", "2024-01-03"], np.array([0.01, 0.02]))
-    b = (["2024-01-02", "2024-01-03", "2024-01-04"], np.array([0.03, 0.04]))
+    a = (["2024-01-02", "2024-01-03"], np.array([0.01, 0.02]))
+    b = (["2024-01-03", "2024-01-04"], np.array([0.03, 0.04]))
     m = _align([a, b])
     # Ortak gün yalnız 2024-01-03: a'nın 2. getirisi, b'nin 1. getirisi.
     assert m.shape == (1, 2)
     assert m[0].tolist() == [0.02, 0.03]
+
+
+def test_align_accepts_research_record_format() -> None:
+    """Regresyon: research._result kaydı daily_equity'ye başlangıç noktasını ekler
+    (len = len(dates) + 1); getiri dizisi dates ile aynı uzunlukta olmalı."""
+    from dtb.validation.run_search import _align, _returns  # noqa: PLC0415
+
+    rec_a = (["2024-01-01", "2024-01-02"], [100.0, 101.0, 99.99])  # (dates, daily_equity)
+    rec_b = (["2024-01-02", "2024-01-03"], [100.0, 102.0, 102.0])
+    series = [(dates, _returns(eq)) for dates, eq in (rec_a, rec_b)]
+    m = _align(series)
+    assert m.shape == (1, 2)  # ortak gün 2024-01-02
+    assert m[0].tolist() == pytest.approx([-0.01, 0.02])

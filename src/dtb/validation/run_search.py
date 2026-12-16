@@ -110,7 +110,9 @@ def _metrics(r: F64, initial: float = 10_000.0) -> dict[str, Any]:
 
 def _align(series: list[tuple[list[str], F64]]) -> F64:
     """Aynı blokta adayların günlük getirilerini ortak takvim günlerinde hizalar (gün × aday)."""
-    maps = [dict(zip(d[1:], r, strict=True)) for d, r in series]  # getiri i → gün i+1
+    # Kayıt biçimi: daily_equity = [başlangıç, gün_0, ..., gün_n], dates = [gün_0, ..., gün_n].
+    # Dolayısıyla getiri i, dates[i] gününün kapanışında biten getiridir (uzunluklar eşit).
+    maps = [dict(zip(d, r, strict=True)) for d, r in series]
     common = sorted(set.intersection(*[set(m) for m in maps]))
     out: F64 = np.array([[m[day] for m in maps] for day in common], dtype=np.float64)
     return out
